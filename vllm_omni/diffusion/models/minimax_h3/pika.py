@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -63,6 +64,25 @@ PIKA_CONDITION_NOISE_AUG = 0.999
 PIKA_NUMERICS_POLICY = {"ref2va": "fp32_conditioning_v1", "fl2va": "bf16_conditioning_v1"}
 # FL2VA (bf16 conditioning, crop-fit keyframes) is not ported yet.
 PIKA_SERVED_TASKS = frozenset({"ref2va"})
+
+
+PIKA_EXPERIMENT_SAMPLER_ENV = "VLLM_OMNI_PIKA_EXPERIMENT_SAMPLER"
+PIKA_EXPERIMENT_SAMPLERS = ("euler", "renoise")
+
+
+def pika_experiment_sampler() -> str | None:
+    """Research override (unset = Pika contract): run the adapter for any step count.
+
+    ``euler``: base flow-matching Euler on the base uniform time-shifted ladder.
+    ``renoise``: Pika's re-noising sampler on that same ladder. Initial noise,
+    reference augmentation and numerics stay Pika's. Outputs are not Pika samples.
+    """
+    value = os.environ.get(PIKA_EXPERIMENT_SAMPLER_ENV, "").strip().lower()
+    if not value:
+        return None
+    if value not in PIKA_EXPERIMENT_SAMPLERS:
+        raise ValueError(f"{PIKA_EXPERIMENT_SAMPLER_ENV} must be one of {PIKA_EXPERIMENT_SAMPLERS}, got {value!r}")
+    return value
 
 
 def pika_sigmas(shift: float) -> list[float]:
@@ -114,7 +134,10 @@ class PikaSpec:
         if task != self.task:
             raise ValueError(f"{self.name} {self.task} adapter cannot serve task={task}")
         steps = getattr(sampling, "num_inference_steps", None)
-        if steps is not None and int(steps) != self.denoise_steps:
+        experiment = pika_experiment_sampler()
+        if experiment is not None and step_execution:
+            raise ValueError(f"{PIKA_EXPERIMENT_SAMPLER_ENV} is request-mode only")
+        if experiment is None and steps is not None and int(steps) != self.denoise_steps:
             raise ValueError(
                 f"{self.name} requires num_inference_steps={self.denoise_steps} (transformer forwards) or omitted, "
                 f"got {steps}"
@@ -432,6 +455,7 @@ __all__ = [
     "PikaNoise",
     "PikaSpec",
     "describe_pika_sigmas",
+    "pika_experiment_sampler",
     "load_pika_golden_conditioning",
     "pika_sigmas",
     "read_pika_spec",

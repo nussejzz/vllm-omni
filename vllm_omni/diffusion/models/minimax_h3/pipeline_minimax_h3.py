@@ -208,6 +208,7 @@ from .pika import (
     PikaSpec,
     describe_pika_sigmas,
     load_pika_golden_conditioning,
+    pika_experiment_sampler,
     read_pika_spec,
 )
 from .quality_policy import MINIMAX_H3_GENERIC_CACHE_KEY, MiniMaxH3QualityPolicy
@@ -991,6 +992,9 @@ class MiniMaxH3Pipeline(
             )
         else:
             self.diffusion_lora_fixed_adapter = True
+        if pika_experiment_sampler() is not None:
+            logger.warning("Pika H3 Flex EXPERIMENT sampler=%s: any step count, outputs are not Pika samples",
+                           pika_experiment_sampler())
         logger.info(
             "Pika H3 Flex server mode: %s %s (%s, %s), %d re-noising steps, sigmas %s, TF32 matmul/cudnn %s -> %s",
             spec.release_id,
@@ -1778,6 +1782,9 @@ class MiniMaxH3Pipeline(
         """
         pika = getattr(self, "_pika_spec", None)
         if pika is not None:
+            if pika_experiment_sampler() is not None:
+                # Step-count experiment: the base uniform ladder for the requested count.
+                return None, int(sampling.num_inference_steps or 50)
             # Pika's knots; the per-modality shifted ladders are built by pika_sigmas().
             return pika.base_schedule, pika.denoise_steps
         if self._fasth3 is not None:
@@ -2301,11 +2308,21 @@ class MiniMaxH3Pipeline(
             rejected = [name for name, present in unsupported.items() if present]
             if rejected:
                 raise OmniClientError(f"{pika.name} does not support {', '.join(rejected)}")
-            if num_steps != pika.denoise_steps:
-                raise ValueError(f"{pika.name} runs {pika.denoise_steps} steps, got {num_steps}")
-            sampler = RENOISE_SAMPLER
-            video_sigmas = pika.video_sigmas
-            audio_sigmas = pika.audio_sigmas
+            experiment = pika_experiment_sampler()
+            if experiment is None:
+                if num_steps != pika.denoise_steps:
+                    raise ValueError(f"{pika.name} runs {pika.denoise_steps} steps, got {num_steps}")
+                sampler = RENOISE_SAMPLER
+                video_sigmas = pika.video_sigmas
+                audio_sigmas = pika.audio_sigmas
+            else:
+                sampler = RENOISE_SAMPLER if experiment == "renoise" else "euler"
+                video_sigmas = minimax_h3_time_shift_sigmas(num_steps=num_steps, shift_scale=video_shift)
+                audio_sigmas = minimax_h3_time_shift_sigmas(num_steps=num_steps, shift_scale=audio_shift)
+                logger.warning(
+                    "%s EXPERIMENT: sampler=%s steps=%d video sigmas %.4f..%.4f (not a Pika sample)",
+                    pika.name, sampler, num_steps, video_sigmas[0], video_sigmas[-2],
+                )
             # Every SP rank draws the same full tensors on its own device; see PikaNoise.
             noise_source = PikaNoise(
                 seed=seed,
@@ -2540,7 +2557,9 @@ class MiniMaxH3Pipeline(
             initial_audio[branch.audio_update_mask] *= audio_sigmas[0]
         return {
             "branch": branch,
-            "noise_source": noise_source,
+            # Only the re-noising sampler consumes the stream; the Euler experiment keeps
+            # Pika's initial noise and reference augmentation but samples deterministically.
+            "noise_source": noise_source if sampler == RENOISE_SAMPLER else None,
             # The request-mode loop moves these onto the device itself; step mode
             # keeps them resident across steps, so normalize once for both.
             "video_rows": initial_video.to(device=self.device, dtype=torch.float32),
