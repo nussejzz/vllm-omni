@@ -267,6 +267,9 @@ _MODEL_INTERNALIZE = (
     # MiniMax-H3: transitional rollback/A-B switch for direct reference-video
     # frame decoding (0 = lossless prepared.mp4 round trip).
     "VLLM_OMNI_H3_REFERENCE_DECODE_WORKERS",
+    # MiniMax-H3: transitional rollback/A-B switch for the cross-clip VAE tile
+    # schedule (0 = one tile schedule and gather per temporal clip).
+    "VLLM_OMNI_H3_VAE_GLOBAL_TILES",
     # CI-only fallback for memory-constrained MOSS Realtime qualification.
     "VLLM_OMNI_MOSS_REALTIME_REF_ENCODER_DEVICE",
     "VLLM_OMNI_QWEN_VISUAL_DEBUG_DIR",
