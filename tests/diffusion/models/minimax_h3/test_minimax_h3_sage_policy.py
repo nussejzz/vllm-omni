@@ -124,3 +124,29 @@ def test_hadamard_preserves_scores_and_output():
     plan = sp.build_plan(sp.SageRule(rows="video", hadamard=True, kernel="sage2"), used=used, local_heads=3, ulysses_rank=0, video_spans=spans)
     out = sp.run_plan(q, k, v, plan, {"base": _ref_attn, "sage2": _ref_attn})
     assert torch.allclose(out[0, :used], _ref_attn(q[0, :used], k[0, :used], v[0, :used]), atol=1e-5)
+
+
+def test_fa3_pieces_pin_one_split(monkeypatch):
+    """FA3 pieces pass num_splits=1 (a small piece would otherwise split KV and lose bitwise parity); FA4 does not."""
+    import types
+
+    calls = []
+
+    def fake_varlen(**kw):
+        calls.append(kw)
+        return torch.zeros_like(kw["q"])
+
+    fake = types.ModuleType("vllm_omni.diffusion.attention.backends.utils.fa")
+    fake.flash_attn_varlen_func = fake_varlen
+    fake.vllm_varlen_version_kwargs = lambda fn: {"fa_version": 3}
+    monkeypatch.setitem(sys.modules, fake.__name__, fake)
+    q, k, v = torch.zeros(5, 2, 8), torch.zeros(9, 2, 8), torch.zeros(9, 2, 8)
+    sp.fa_varlen_kernel(0.5)(q, k, v)  # base kernel: platform FA version (3 on Hopper)
+    sp.fa_varlen_kernel(0.5, 3)(q, k, v)
+    sp.fa_varlen_kernel(0.5, 4)(q, k, v)
+    assert [c.get("num_splits") for c in calls] == [1, 1, None]
+    assert [c["fa_version"] for c in calls] == [3, 3, 4]
+    assert all(c["max_seqlen_q"] == 5 and c["max_seqlen_k"] == 9 and c["causal"] is False for c in calls)
+    fake.vllm_varlen_version_kwargs = lambda fn: {}  # non-vLLM flash-attn: leave num_splits alone
+    sp.fa_varlen_kernel(0.5)(q, k, v)
+    assert "num_splits" not in calls[-1]

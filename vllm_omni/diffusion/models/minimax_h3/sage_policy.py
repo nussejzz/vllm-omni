@@ -361,6 +361,13 @@ def _cu(n: int, device: torch.device) -> torch.Tensor:
     return cached
 
 
+# FA3's num_splits=0 lets a heuristic choose split-KV from the number of query tiles. The baseline call
+# (every live row x 7 heads: thousands of tiles) never splits, but a small piece of a plan (e.g. the 828
+# audio rows between the two videos, or one row) does, and the split-KV combine changes the bits of those
+# rows. Pinning one split keeps every FA3 piece bitwise equal to the same rows of the unsplit full call.
+FA3_PIECE_NUM_SPLITS = 1
+
+
 def fa_varlen_kernel(scale: float, fa_version: int | None = None) -> AttnFn:
     def run(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
         from vllm_omni.diffusion.attention.backends.utils.fa import flash_attn_varlen_func, vllm_varlen_version_kwargs
@@ -368,6 +375,8 @@ def fa_varlen_kernel(scale: float, fa_version: int | None = None) -> AttnFn:
         kwargs = vllm_varlen_version_kwargs(flash_attn_varlen_func)
         if fa_version is not None:
             kwargs["fa_version"] = fa_version
+        if kwargs.get("fa_version") == 3:
+            kwargs["num_splits"] = FA3_PIECE_NUM_SPLITS
         out = flash_attn_varlen_func(
             q=q,
             k=k,
