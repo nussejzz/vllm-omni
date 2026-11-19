@@ -43,6 +43,7 @@ from vllm_omni.diffusion.layers.rope import RotaryEmbedding
 from vllm_omni.diffusion.offloader.module_residency import BoundedAllocatorCache, PinnedModuleStager
 
 from .adaln_cache import MiniMaxH3RuntimeAdalnCache
+from .sage_policy import h3_sage_policy_from_env
 from .vdnh3 import VDNConfig, VDNH3HybridAttention
 
 if TYPE_CHECKING:
@@ -316,6 +317,13 @@ class MiniMaxH3Attention(nn.Module):
         self._prefix = prefix
         from .attention.fastvideo_h3 import MiniMaxH3VSAImpl
 
+        impl_overrides: dict[str, Any] = {"FASTVIDEO_VSA": MiniMaxH3VSAImpl}
+        if h3_sage_policy_from_env() is not None:
+            # Default-off selective attention kernels (VLLM_OMNI_H3_SAGE_POLICY). Unset keeps the stock
+            # FlashAttentionImpl; the override only changes the calls its policy selects.
+            from .attention.sage_h3 import MiniMaxH3SelectiveAttnImpl
+
+            impl_overrides["FLASH_ATTN"] = MiniMaxH3SelectiveAttnImpl
         self.attention = Attention(
             num_heads=self.num_heads,
             num_kv_heads=self.num_kv_heads,
@@ -328,7 +336,7 @@ class MiniMaxH3Attention(nn.Module):
             role_category=role_category,
             skip_sequence_parallel=skip_sequence_parallel,
             prefix=prefix,
-            impl_overrides={"FASTVIDEO_VSA": MiniMaxH3VSAImpl},
+            impl_overrides=impl_overrides,
         )
 
     def enable_vsa_gate(self) -> None:
