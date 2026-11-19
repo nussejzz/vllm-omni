@@ -127,7 +127,8 @@ def test_hadamard_preserves_scores_and_output():
 
 
 def test_fa3_pieces_pin_one_split(monkeypatch):
-    """FA3 pieces pass num_splits=1 (a small piece would otherwise split KV and lose bitwise parity); FA4 does not."""
+    """FA3 pieces pin num_splits=1 and a >= 128-row max_seqlen_q (a small piece would otherwise split KV or pick
+    the one-warpgroup tile and lose bitwise parity with the full call); FA4 is left alone."""
     import types
 
     calls = []
@@ -146,7 +147,12 @@ def test_fa3_pieces_pin_one_split(monkeypatch):
     sp.fa_varlen_kernel(0.5, 4)(q, k, v)
     assert [c.get("num_splits") for c in calls] == [1, 1, None]
     assert [c["fa_version"] for c in calls] == [3, 3, 4]
-    assert all(c["max_seqlen_q"] == 5 and c["max_seqlen_k"] == 9 and c["causal"] is False for c in calls)
+    # FA3 pieces advertise >= one 128-row query tile (<= 64 would pick the one-warpgroup tile); FA4 the real length.
+    assert [c["max_seqlen_q"] for c in calls] == [128, 128, 5]
+    assert all(c["max_seqlen_k"] == 9 and c["causal"] is False and int(c["cu_seqlens_q"][-1]) == 5 for c in calls)
+    big = torch.zeros(300, 2, 8)
+    sp.fa_varlen_kernel(0.5)(big, k, v)
+    assert calls[-1]["max_seqlen_q"] == 300 and calls[-1]["num_splits"] == 1
     fake.vllm_varlen_version_kwargs = lambda fn: {}  # non-vLLM flash-attn: leave num_splits alone
     sp.fa_varlen_kernel(0.5)(q, k, v)
     assert "num_splits" not in calls[-1]

@@ -366,6 +366,10 @@ def _cu(n: int, device: torch.device) -> torch.Tensor:
 # audio rows between the two videos, or one row) does, and the split-KV combine changes the bits of those
 # rows. Pinning one split keeps every FA3 piece bitwise equal to the same rows of the unsplit full call.
 FA3_PIECE_NUM_SPLITS = 1
+# FA3 also switches to a one-MMA-warpgroup tile (different KV block size, so different bits) when
+# max_seqlen_q <= 64. Advertising at least one full 128-row query tile keeps the full call's tile; the
+# extra grid rows past cu_seqlens_q exit early.
+FA3_PIECE_MIN_MAX_SEQLEN_Q = 128
 
 
 def fa_varlen_kernel(scale: float, fa_version: int | None = None) -> AttnFn:
@@ -375,15 +379,17 @@ def fa_varlen_kernel(scale: float, fa_version: int | None = None) -> AttnFn:
         kwargs = vllm_varlen_version_kwargs(flash_attn_varlen_func)
         if fa_version is not None:
             kwargs["fa_version"] = fa_version
+        max_seqlen_q = q.shape[0]
         if kwargs.get("fa_version") == 3:
             kwargs["num_splits"] = FA3_PIECE_NUM_SPLITS
+            max_seqlen_q = max(max_seqlen_q, FA3_PIECE_MIN_MAX_SEQLEN_Q)
         out = flash_attn_varlen_func(
             q=q,
             k=k,
             v=v,
             cu_seqlens_q=_cu(q.shape[0], q.device),
             cu_seqlens_k=_cu(k.shape[0], q.device),
-            max_seqlen_q=q.shape[0],
+            max_seqlen_q=max_seqlen_q,
             max_seqlen_k=k.shape[0],
             causal=False,
             softmax_scale=scale,
