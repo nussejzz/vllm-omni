@@ -37,6 +37,17 @@ def _ulysses_rank() -> int:
         return 0
 
 
+def _describe_rule(rule: Any) -> str:
+    def fmt(value: Any) -> str:
+        return "all" if value is None else ",".join(str(i) for i in sorted(value)) or "none"
+
+    heads = f"gheads={fmt(rule.gheads)}" if rule.gheads is not None else f"heads={fmt(rule.heads)}"
+    return (
+        f"{rule.name}: steps={fmt(rule.steps)} blocks={fmt(rule.blocks)} {heads} rows={rule.rows} "
+        f"kernel={rule.kernel} hadamard={rule.hadamard} kwargs={dict(rule.kernel_kwargs)}"
+    )
+
+
 class MiniMaxH3SelectiveAttnImpl(FlashAttentionImpl):
     def __init__(
         self,
@@ -68,6 +79,13 @@ class MiniMaxH3SelectiveAttnImpl(FlashAttentionImpl):
         self._h3_block = int(match.group(1)) if match is not None and role == "self" and not causal else None
         self._h3_policy = h3_sage_policy_from_env()
         self._h3_plans: dict[tuple, AttentionPlan | None] = {}
+        if self._h3_block == 0 and self._h3_policy is not None:
+            # Once per process: a policy whose rules never match leaves no other trace (outputs stay bitwise).
+            logger.info(
+                "H3 selective attention override installed (%s): %s",
+                prefix,
+                "; ".join(_describe_rule(rule) for rule in self._h3_policy.rules),
+            )
 
     def _h3_plan(self, query: torch.Tensor, attn_metadata: AttentionMetadata | None) -> AttentionPlan | None:
         policy = self._h3_policy
