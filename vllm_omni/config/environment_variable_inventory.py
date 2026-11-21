@@ -282,6 +282,9 @@ _MODEL_DEPRECATE_REMOVE = (
     "MINICPMO_TOKEN2WAV_TRT",
     "MINICPMO_TOKEN2WAV_TRT_CACHE",
     "MINICPMO_TOKEN2WAV_TRT_DTYPE",
+    # MiniMax-H3: transitional rollback switch for direct reference-video
+    # frame decoding (0 = the lossless prepared.mp4 round trip).
+    "VLLM_OMNI_H3_REFERENCE_DECODE_WORKERS",
     "VLLM_OMNI_LINGBOT_ACTION_ROOT",
     "VLLM_OMNI_VAE_ENCODE_LEGACY_PREP",
     "VLLM_OMNI_VAE_LEGACY_TEMPORAL",
