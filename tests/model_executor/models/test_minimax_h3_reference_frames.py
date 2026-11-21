@@ -794,6 +794,24 @@ def _prepare(videos, audio, *, images=True, start=None, task="ref2va", audio_mod
     )
 
 
+def _count_audio_work(monkeypatch) -> dict[str, int]:
+    """Count reference-audio probes and decodes, on every path that makes them."""
+    calls = {"probe": 0, "load": 0}
+    probe, load = reference_video._probe_audio, processing.load_audio_file
+
+    def counted_probe(path):
+        calls["probe"] += 1
+        return probe(path)
+
+    def counted_load(path):
+        calls["load"] += 1
+        return load(path)
+
+    monkeypatch.setattr(reference_video, "_probe_audio", counted_probe)
+    monkeypatch.setattr(processing, "load_audio_file", counted_load)
+    return calls
+
+
 @pytest.mark.parametrize(
     ("videos", "video_labels"),
     [
@@ -807,7 +825,7 @@ def test_encoder_inputs_are_identical_to_the_legacy_path(
     monkeypatch, sources, reference_mp3, legacy_decoder, videos, video_labels
 ):
     name = reference_video.MINIMAX_H3_REFERENCE_DECODE_WORKERS_ENV
-    legacy_loads = []
+    legacy_loads, prefetches, resizes = [], [], []
     load_video_frames = processing.load_video_frames
 
     def counted_load_video_frames(path):
@@ -815,6 +833,20 @@ def test_encoder_inputs_are_identical_to_the_legacy_path(
         return load_video_frames(path)
 
     monkeypatch.setattr(processing, "load_video_frames", counted_load_video_frames)
+    start = processing._ReferenceAudioPrefetch.start
+
+    def counted_start(self, values):
+        prefetches.append(list(values))
+        return start(self, values)
+
+    monkeypatch.setattr(processing._ReferenceAudioPrefetch, "start", counted_start)
+    prepare_images = processing._prepare_encoder_images
+
+    def counted_prepare_images(*args, **kwargs):
+        resizes.append(kwargs["parallel"])
+        return prepare_images(*args, **kwargs)
+
+    monkeypatch.setattr(processing, "_prepare_encoder_images", counted_prepare_images)
     digests = {}
     settings = ("0", "1", "3", "8", None)
     for raw in settings:
@@ -823,14 +855,64 @@ def test_encoder_inputs_are_identical_to_the_legacy_path(
         else:
             monkeypatch.setenv(name, raw)
         legacy_loads.clear()
+        prefetches.clear()
+        resizes.clear()
         digests[raw] = _digest(_prepare([sources[video] for video in videos], reference_mp3["valid"], start=0.37))
-        # 0 reads every reference back from its prepared.mp4; any other value never does.
+        # 0 is the whole serial path: no direct decode, no audio prefetch, no parallel resize.
         assert len(legacy_loads) == (len(videos) if raw == "0" else 0)
+        assert prefetches == ([] if raw == "0" else [[reference_mp3["valid"]]]), raw
+        assert resizes == [raw != "0"], raw
         assert _ffmpeg_children() == []
     assert digests["0"]["video_audios"][0] is not None
     assert digests["0"]["condition_labels"] == [("image", 1), ("image", 2), *video_labels, ("audio", 2)]
     for raw in settings[1:]:
         assert digests[raw] == digests["0"], raw
+
+
+def test_lock_source_audio_is_neither_probed_nor_prefetched(monkeypatch, sources, reference_mp3):
+    name = reference_video.MINIMAX_H3_REFERENCE_DECODE_WORKERS_ENV
+    digests = {}
+    for raw in ("0", "8"):
+        monkeypatch.setenv(name, raw)
+        calls = _count_audio_work(monkeypatch)
+        prepared = _prepare([sources["s30_audio"]], reference_mp3["valid"], audio_mode="lock_source")
+        assert calls == {"probe": 0, "load": 1}, raw
+        digests[raw] = _digest(prepared)
+    assert digests["8"] == digests["0"]
+
+
+@pytest.mark.parametrize("workers", ["0", "8"])
+@pytest.mark.parametrize(
+    ("audio", "match"),
+    [
+        ("too_short", r"reference audio 0 duration must be in \[2, 15\] seconds, got 1\.0"),
+        ("too_long", r"reference audio 0 duration must be in \[2, 15\] seconds, got 16\.0"),
+    ],
+)
+def test_invalid_reference_audio_error_is_unchanged_and_is_never_decoded(
+    monkeypatch, sources, reference_mp3, workers, audio, match
+):
+    monkeypatch.setenv(reference_video.MINIMAX_H3_REFERENCE_DECODE_WORKERS_ENV, workers)
+    calls = _count_audio_work(monkeypatch)
+    with pytest.raises(OmniClientError, match=match):
+        _prepare([sources["s25_short"]], reference_mp3[audio], images=False)
+    assert calls == {"probe": 1, "load": 0}
+    assert _ffmpeg_children() == []
+
+
+@pytest.mark.parametrize(
+    ("task", "audio_count", "match"),
+    [
+        ("t2va", 1, "t2va does not accept image, video, or audio conditions"),
+        ("ref2va", 4, "ref2va accepts at most 3 standalone audio references"),
+    ],
+)
+def test_rejected_requests_touch_no_reference_audio(monkeypatch, reference_mp3, task, audio_count, match):
+    monkeypatch.delenv(reference_video.MINIMAX_H3_REFERENCE_DECODE_WORKERS_ENV, raising=False)
+    calls = _count_audio_work(monkeypatch)
+    with pytest.raises(OmniClientError, match=match):
+        _prepare([], [reference_mp3["valid"]] * audio_count, images=task == "ref2va", task=task)
+    assert calls == {"probe": 0, "load": 0}
 
 
 def test_unconsumed_frame_jobs_are_cancelled_on_error(monkeypatch, sources, reference_mp3):

@@ -29,9 +29,9 @@ logger = init_logger(__name__)
 
 MINIMAX_H3_PREPARED_REFERENCE_VIDEOS_KEY = "minimax_h3_prepared_reference_videos"
 # Transitional switch for direct reference-video frame decoding: unset uses
-# the default worker count, 0 restores the lossless prepared.mp4 round trip,
-# N decodes each request's reference videos with N ffmpeg processes split
-# across them, at least one per video.
+# the default worker count, 0 restores the lossless prepared.mp4 round trip
+# (and the other reference prefetches), N decodes each request's reference
+# videos with N ffmpeg processes split across them, at least one per video.
 MINIMAX_H3_REFERENCE_DECODE_WORKERS_ENV = "VLLM_OMNI_H3_REFERENCE_DECODE_WORKERS"
 # Each split process decodes the whole source with its own decoder buffers,
 # so ffmpeg CPU time and memory grow with the process count while the
@@ -297,32 +297,49 @@ def _probe_audio(path: str) -> dict[str, Any]:
     }
 
 
-def validate_reference_audio_files(values: Any) -> None:
-    """Validate path-backed standalone audio references against the H3 spec."""
+def validate_reference_audio_files(
+    values: Any,
+    *,
+    probe: Callable[[str], dict[str, Any]] | None = None,
+) -> None:
+    """Validate path-backed standalone audio references against the H3 spec.
+
+    ``probe`` replaces :func:`probe_reference_audio`, e.g. to consume a prefetched probe.
+    """
     total_duration = 0.0
     for index, value in enumerate(_audio_items(values)):
         if not isinstance(value, (str, os.PathLike)):
             continue
         source = str(value)
-        meta = _probe_audio(source)
-        file_size = int(meta["file_size"])
-        if file_size > MINIMAX_H3_MAX_AUDIO_BYTES:
-            raise OmniClientError(f"reference audio {index} exceeds the 15 MiB size limit")
-        if not set(meta["format_names"]).intersection(MINIMAX_H3_AUDIO_FORMATS):
-            formats = ", ".join(meta["format_names"]) or "unknown"
-            raise OmniClientError(f"reference audio {index} must be WAV or MP3, got {formats}")
-        codec = str(meta["codec"]).lower()
-        if codec not in MINIMAX_H3_AUDIO_CODECS and not codec.startswith("pcm_"):
-            raise OmniClientError(f"reference audio {index} must use MP3 or PCM audio, got {codec or 'unknown'}")
-        duration = float(meta["duration"])
-        if (
-            not math.isfinite(duration)
-            or not MINIMAX_H3_MIN_REFERENCE_DURATION <= duration <= MINIMAX_H3_MAX_REFERENCE_DURATION
-        ):
-            raise OmniClientError(f"reference audio {index} duration must be in [2, 15] seconds, got {duration:.3f}")
-        total_duration += duration
+        meta = (probe or probe_reference_audio)(source)
+        total_duration += validate_reference_audio_metadata(meta, index=index)
     if total_duration > MINIMAX_H3_MAX_REFERENCE_TOTAL_DURATION:
         raise OmniClientError("reference audio must be at most 15 seconds in total")
+
+
+def probe_reference_audio(path: str) -> dict[str, Any]:
+    """Probe one path-backed standalone audio reference for :func:`validate_reference_audio_metadata`."""
+    return _probe_audio(path)
+
+
+def validate_reference_audio_metadata(meta: dict[str, Any], *, index: int) -> float:
+    """Check one probed standalone audio file against the H3 spec; return its duration."""
+    file_size = int(meta["file_size"])
+    if file_size > MINIMAX_H3_MAX_AUDIO_BYTES:
+        raise OmniClientError(f"reference audio {index} exceeds the 15 MiB size limit")
+    if not set(meta["format_names"]).intersection(MINIMAX_H3_AUDIO_FORMATS):
+        formats = ", ".join(meta["format_names"]) or "unknown"
+        raise OmniClientError(f"reference audio {index} must be WAV or MP3, got {formats}")
+    codec = str(meta["codec"]).lower()
+    if codec not in MINIMAX_H3_AUDIO_CODECS and not codec.startswith("pcm_"):
+        raise OmniClientError(f"reference audio {index} must use MP3 or PCM audio, got {codec or 'unknown'}")
+    duration = float(meta["duration"])
+    if (
+        not math.isfinite(duration)
+        or not MINIMAX_H3_MIN_REFERENCE_DURATION <= duration <= MINIMAX_H3_MAX_REFERENCE_DURATION
+    ):
+        raise OmniClientError(f"reference audio {index} duration must be in [2, 15] seconds, got {duration:.3f}")
+    return duration
 
 
 def validate_reference_audio_waveforms(values: list[tuple[torch.Tensor, int]]) -> None:
@@ -1303,9 +1320,11 @@ __all__ = [
     "load_video_frames",
     "prepare_edit_video",
     "prepare_reference_videos",
+    "probe_reference_audio",
     "reference_frame_workers",
     "sample_reference_video_frames",
     "start_reference_video_frames",
     "validate_reference_audio_files",
+    "validate_reference_audio_metadata",
     "validate_reference_audio_waveforms",
 ]
