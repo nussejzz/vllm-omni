@@ -63,6 +63,7 @@ from vllm_omni.diffusion.offloader.config import (
     DIT_COMPONENT,
     TEXT_ENCODER_COMPONENT,
     OffloadStrategy,
+    offload_enabled,
     offload_streams_blocks,
     resolve_offload,
     resolve_offload_strategy,
@@ -500,6 +501,57 @@ def _register_dlo_component_cache(cache: BoundedAllocatorCache, *components: Any
     for component in components:
         if component is not None:
             component.set_omni_component_cache(cache)
+
+
+# Rollback switch for the resident stage-boundary allocator policy: unset or
+# "bounded" (default) keeps idle allocator pages within the bounds of
+# ``_resident_stage_allocator_cache`` where it applies; "force" restores the
+# unconditional empty_cache at every boundary.
+MINIMAX_H3_STAGE_CACHE_RELEASE_ENV = "VLLM_OMNI_H3_STAGE_CACHE_RELEASE"
+_STAGE_CACHE_RELEASE_MODES = ("bounded", "force")
+# The resident policy releases whenever less than this share of the device is
+# physically free. That is as much as its idle-cache bound (25%, the
+# BoundedAllocatorCache default) may retain, so a boundary that retains pages
+# leaves at least as much memory free as it keeps cached, and a deployment
+# running close to device capacity keeps the forced release. The DLO
+# component cache keeps its default 5%.
+_RESIDENT_STAGE_MIN_FREE_FRACTION = 0.25
+
+
+def _stage_cache_release_mode() -> str:
+    raw = os.environ.get(MINIMAX_H3_STAGE_CACHE_RELEASE_ENV, "")
+    mode = raw.strip() or "bounded"
+    if mode not in _STAGE_CACHE_RELEASE_MODES:
+        raise ValueError(f"{MINIMAX_H3_STAGE_CACHE_RELEASE_ENV} must be 'bounded' or 'force', got {raw!r}")
+    return mode
+
+
+def _resident_stage_allocator_cache(
+    od_config: OmniDiffusionConfig, device: torch.device
+) -> BoundedAllocatorCache | None:
+    """Return the stage-boundary allocator policy of a fully resident pipeline.
+
+    Without one, ``MiniMaxH3Pipeline._release_stage_cache`` forces
+    ``empty_cache`` at every stage boundary. Only a fully resident pipeline
+    on a discrete CUDA device gets one. It keeps idle pages while they are at
+    most 25% of device capacity and at least 25% of the device is physically
+    free (``_RESIDENT_STAGE_MIN_FREE_FRACTION``), and releases them as soon as
+    either bound is crossed. Every other setup keeps the forced release: any
+    offload strategy or HSDP weight sharding (the low-memory deployments the
+    forced release was added for; HSDP's all-gather stream also caches blocks
+    the compute stream cannot reuse), an integrated (UMA) device, whose
+    cached pages are system memory, other platforms (not measured), and
+    ``VLLM_OMNI_H3_STAGE_CACHE_RELEASE=force``.
+    """
+    if _stage_cache_release_mode() == "force":
+        return None
+    if offload_enabled(od_config) or od_config.parallel_config.use_hsdp:
+        return None
+    if device.type != "cuda" or not current_omni_platform.is_cuda():
+        return None
+    if current_omni_platform.is_integrated_gpu(device.index):
+        return None
+    return BoundedAllocatorCache(device, min_free_fraction=_RESIDENT_STAGE_MIN_FREE_FRACTION)
 
 
 def _device_prefix(continuation: LatentContinuation, device: torch.device) -> LatentPrefix:
@@ -1378,6 +1430,10 @@ class MiniMaxH3Pipeline(
                 )
             elif offloads_text_encoder:
                 _register_dlo_component_cache(self._dlo_component_cache, self.text_encoder)
+        # Without a DLO component cache, a fully resident pipeline keeps idle
+        # allocator pages across stage boundaries within bounds (see
+        # _release_stage_cache); None keeps the forced release.
+        self._stage_allocator_cache = _resident_stage_allocator_cache(od_config, self.device)
 
         self._quality_policy = MiniMaxH3QualityPolicy(od_config)
         self._cache_dit_runtime = RequestScopedCacheDiTRuntime(self)
@@ -1907,8 +1963,9 @@ class MiniMaxH3Pipeline(
                 )
                 rows.append(video_rows)
                 shapes.extend(video_shapes)
-        # The latents are extracted; the encode's input/staging pages are idle
-        # and must not stay mapped through the denoise and decode peaks.
+        # The latents are extracted; the encode's input/staging pages are idle.
+        # Hand them to the stage-boundary release policy before the denoise
+        # and decode peaks (see _release_stage_cache).
         if needs_video_vae:
             self._release_stage_cache()
         return (torch.cat(rows) if rows else None), shapes
@@ -2631,13 +2688,33 @@ class MiniMaxH3Pipeline(
     def _release_stage_cache(self) -> None:
         """Return idle allocator pages to the device at stage boundaries.
 
-        The bounded component cache releases only past its idle-cache bound
-        (>25% of device capacity), which on large devices lets a finished
-        stage's freed activations -- the DiT's denoise buffers, an encode
-        input, a decoded frame tensor -- stay physically mapped across the
-        next stage's peak. Forcing the release at a boundary is exact (only
-        free pages are returned; live tensors are untouched) and costs one
-        remap per later allocation.
+        With a DLO component cache the release is forced: that cache releases
+        only past its idle-cache bound (>25% of device capacity), which on
+        large devices lets a finished stage's freed activations -- the DiT's
+        denoise buffers, an encode input, a decoded frame tensor -- stay
+        physically mapped across the next stage's peak. Forcing the release
+        at a boundary is exact (only free pages are returned; live tensors
+        are untouched) and costs one remap per later allocation.
+
+        A fully resident pipeline (see ``_resident_stage_allocator_cache``)
+        releases only past its bounds instead. There a forced release returns
+        pages that the next stage maps straight back, so every boundary pays
+        the driver unmap and remap calls. Retaining the pages has costs too.
+        The next stage reuses only the cached blocks its allocations fit into,
+        so the reserved peak can rise by up to the retained size, and the
+        process keeps the pages mapped between requests, where other
+        processes on the device cannot use them. Before it reports an
+        out-of-memory error, the caching allocator returns cached pages to
+        the device and retries. Without ``expandable_segments`` it can only
+        return whole free segments, though: free space left in a retained
+        segment that a later allocation has split stays reserved. A next
+        stage that fits after a forced release can then run out of memory,
+        so the policy also releases whenever less than a quarter of the
+        device is free: after a boundary that retains pages, the next stage
+        still has at least a quarter of the device free on top of the cache
+        it can reuse. That narrows the case but does not rule it out.
+        ``VLLM_OMNI_H3_STAGE_CACHE_RELEASE=force`` restores the forced
+        release. Every other setup keeps the forced release.
         """
         cache = getattr(self, "_dlo_component_cache", None)
         if cache is not None:
@@ -2645,6 +2722,10 @@ class MiniMaxH3Pipeline(
                 cache.release_if_needed(force=True)
             except BaseException:
                 logger.exception("Failed to release retained allocator cache at stage boundary")
+            return
+        stage_cache = getattr(self, "_stage_allocator_cache", None)
+        if stage_cache is not None:
+            stage_cache.release_if_needed()
             return
         current_omni_platform.empty_cache()
 
@@ -2656,9 +2737,11 @@ class MiniMaxH3Pipeline(
         height: int,
         width: int,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        # Denoise just ended: its freed activation pages must not stay mapped
-        # through the VAE decode peak. Decoding needs only the ViT decoder
-        # half of the VAE, so the CNN encoder stays off the device.
+        # Denoise just ended: its freed activation pages are idle, and the
+        # stage-boundary release policy decides whether they stay mapped
+        # through the VAE decode peak (see _release_stage_cache). Decoding
+        # needs only the ViT decoder half of the VAE, so the CNN encoder stays
+        # off the device.
         self._release_stage_cache()
         with self._component_on_device(self.video_vae.decoder_component):
             with current_omni_platform.create_autocast_context(
@@ -4304,14 +4387,16 @@ class MiniMaxH3Pipeline(
                     video, audio = trim_decoded_overlap(video, audio, **trim)
                 # Rebind rather than append the expression: the local would
                 # otherwise keep the decoded frames' device storage alive for the
-                # rest of the iteration, and the next seed's diffuse() -- the DiT
-                # reload this release exists to make room for -- runs before the
-                # loop rebinds it. post_decode() rebinds for the same reason.
+                # rest of the iteration, and the next seed's diffuse() -- under
+                # model-level offload, the DiT reload this release makes room
+                # for -- runs before the loop rebinds it. post_decode() rebinds
+                # for the same reason.
                 video = self._offload_model_cpu_stage_output(_prepare_minimax_h3_video_output(video))
                 videos.append(video)
                 # The FP32 decoded frames are quantized into the appended uint8
-                # tensor; drop the reference and return the idle pages instead of
-                # holding them through the next output's denoise/decode.
+                # tensor; drop the reference so the stage-boundary release policy
+                # can return the idle pages before the next output's
+                # denoise/decode (see _release_stage_cache).
                 del video
                 self._release_stage_cache()
                 audios.append(audio)
