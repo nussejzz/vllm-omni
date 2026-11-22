@@ -3048,11 +3048,25 @@ class MiniMaxH3Pipeline(
         header = [(media.to_metadata(), [value.dtype for value in tensors])] if media is not None else [None]
         dist.broadcast_object_list(header, src=0, group=group)
         metadata, dtypes = header[0]
+        # Non-zero ranks keep uint8 reference videos where the broadcast wrote
+        # them (until ``_encode_local_media`` returns) when the video VAE
+        # normalizes such frames clip by clip on the device: that skips the
+        # pageable device-to-host copy and the per-clip re-upload. With legacy
+        # prep or no checkpoint contract the VAE would copy them back to the
+        # host itself, so they keep the host copy here. Any other dtype keeps
+        # the host copy too, because ``encode_media`` casts videos to uint8 and
+        # a device-side cast need not match the host cast bytewise.
+        resident = range(0)
+        if rank != 0:
+            video_slots = MiniMaxH3EncoderMediaInput.video_tensor_slots(metadata)
+            if video_slots and self.video_vae.prepares_video_on_device():
+                resident = video_slots
         received = []
         for index, dtype in enumerate(dtypes):
             value = _broadcast_tensor(tensors[index] if rank == 0 else None, dtype=dtype, device=self.device)
             if rank != 0:
-                received.append(value.cpu())
+                keep_on_device = index in resident and dtype == torch.uint8
+                received.append(value if keep_on_device else value.cpu())
             del value
         if rank == 0:
             assert media is not None

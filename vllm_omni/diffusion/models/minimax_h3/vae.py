@@ -7,7 +7,7 @@ from __future__ import annotations
 import importlib
 import json
 import os
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from pathlib import Path
 from typing import Any, ClassVar
@@ -93,6 +93,17 @@ def _encoder_fusion_enabled() -> bool:
     if value in ("0", "false", "off"):
         return False
     raise ValueError(f"{_VAE_ENCODER_FUSION_ENV} must be one of 0/1/false/true/off/on, got {value!r}")
+
+
+def _is_device_uint8_video(frames: object) -> bool:
+    """Whether ``frames`` is a device-resident uint8 ``(T, H, W, 3)`` video."""
+    return (
+        isinstance(frames, torch.Tensor)
+        and frames.device.type != "cpu"
+        and frames.dtype == torch.uint8
+        and frames.ndim == 4
+        and frames.shape[-1] == 3
+    )
 
 
 def _load_component_config(component_path: str) -> dict[str, Any]:
@@ -1035,22 +1046,19 @@ class MiniMaxH3VideoVAE(nn.Module, DistributedVaeMixin):
 
     def _stream_video_prep_metadata(
         self,
-        frames: np.ndarray,
-    ) -> tuple[int, int, Any, Any] | None:
+        frames: np.ndarray | torch.Tensor,
+    ) -> tuple[int, int, Sequence[float], Sequence[float]] | None:
         """Return the shared stream-prep clip, pad, mean, and std metadata."""
-        if frames.dtype != np.uint8 or frames.ndim != 4 or frames.shape[-1] != 3:
+        uint8 = torch.uint8 if isinstance(frames, torch.Tensor) else np.uint8
+        if frames.dtype != uint8 or frames.ndim != 4 or frames.shape[-1] != 3:
             return None
         if int(frames.shape[0]) == 0:
             return None
+        contract = self._stream_video_prep_contract()
+        if contract is None:
+            return None
+        clip_length, mean, std = contract
         model = self.model
-        clip_length = getattr(model, "clip_length", None)
-        transform = getattr(getattr(model, "processor", None), "transform", None)
-        mean = getattr(transform, "mean", None)
-        std = getattr(transform, "std", None)
-        if not isinstance(clip_length, int) or clip_length <= 0:
-            return None
-        if mean is None or std is None or len(mean) != 3 or len(std) != 3:
-            return None
         # Mirror the checkpoint's temporal alignment so the device-side
         # ``get_suitable_video_length`` trim is a no-op and the
         # ``encode_temporal`` padding ``torch.cat`` never triggers. A
@@ -1080,6 +1088,33 @@ class MiniMaxH3VideoVAE(nn.Module, DistributedVaeMixin):
                 pad = max(max(chunks, 1) * clip_length + tail - num_frames, 0)
         return clip_length, pad, mean, std
 
+    def _stream_video_prep_contract(self) -> tuple[int, Sequence[float], Sequence[float]] | None:
+        """Return the checkpoint's stream-prep clip length, mean, and std.
+
+        ``None`` when the checkpoint does not expose them; the stream prep is
+        then unavailable for every input.
+        """
+        model = self.model
+        clip_length = getattr(model, "clip_length", None)
+        transform = getattr(getattr(model, "processor", None), "transform", None)
+        mean = getattr(transform, "mean", None)
+        std = getattr(transform, "std", None)
+        if not isinstance(clip_length, int) or clip_length <= 0:
+            return None
+        if mean is None or std is None or len(mean) != 3 or len(std) != 3:
+            return None
+        return clip_length, mean, std
+
+    def prepares_video_on_device(self) -> bool:
+        """Whether ``encode_video`` normalizes device-resident uint8 frames in place.
+
+        ``False`` with ``VLLM_OMNI_VAE_ENCODE_LEGACY_PREP`` or without a
+        discoverable checkpoint contract: ``encode_video`` then copies such
+        frames back to host numpy for the checkpoint's own path, so callers
+        should hand it host frames instead.
+        """
+        return not _legacy_encode_prep_enabled() and self._stream_video_prep_contract() is not None
+
     def predict_video_latent_shape(self, frames: np.ndarray) -> tuple[int, int, int]:
         """Predict the checkpoint latent shape for its reference-video input."""
         effective_frames = int(frames.shape[0])
@@ -1096,7 +1131,7 @@ class MiniMaxH3VideoVAE(nn.Module, DistributedVaeMixin):
 
     def _stream_prepare_video_tensor(
         self,
-        frames: np.ndarray,
+        frames: np.ndarray | torch.Tensor,
         device: torch.device,
     ) -> torch.Tensor | None:
         """Upload a uint8 ``(T, H, W, 3)`` video as one normalized FP32 tensor.
@@ -1111,6 +1146,13 @@ class MiniMaxH3VideoVAE(nn.Module, DistributedVaeMixin):
         ``convert_numpy_to_tensor`` → ``transform_tensor``, so peak device
         memory is the output tensor plus one clip instead of three copies.
 
+        A uint8 tensor already on ``device`` (the reference video non-zero DiT
+        ranks keep where the broadcast wrote it) skips the upload: clips are
+        sliced in place, and only a clip that reaches into the tail pad is
+        materialized, by repeating the last frame on the device. Each clip
+        hands the same uint8 bytes, in the same contiguous ``(t, H, W, 3)``
+        layout, to the same normalization ops as the host path.
+
         Returns ``None`` whenever the checkpoint contract this mirrors (uint8
         frames, ``clip_length`` alignment, processor ``transform`` constants)
         is not discoverable; callers fall back to the legacy path.
@@ -1119,10 +1161,28 @@ class MiniMaxH3VideoVAE(nn.Module, DistributedVaeMixin):
         if prep_metadata is None:
             return None
         clip_length, pad, mean, std = prep_metadata
-        num_frames = int(frames.shape[0])
-        if pad:
-            frames = np.concatenate([frames, np.repeat(frames[-1:], pad, axis=0)])
-            num_frames += pad
+        source_frames = int(frames.shape[0])
+        if isinstance(frames, torch.Tensor):
+            source = frames.to(device=device).contiguous()
+
+            def load_clip(start: int, end: int) -> torch.Tensor:
+                if end <= source_frames:
+                    return source[start:end]
+                last = source[-1:]
+                tail = last.expand(end - max(start, source_frames), *last.shape[1:])
+                return torch.cat([source[start:source_frames], tail])
+
+        else:
+            if pad:
+                frames = np.concatenate([frames, np.repeat(frames[-1:], pad, axis=0)])
+
+            def load_clip(start: int, end: int) -> torch.Tensor:
+                # Frame slices of a C-contiguous (T, H, W, 3) array stay
+                # contiguous, so each clip uploads at uint8 width (4x less
+                # host traffic than the legacy FP32 upload).
+                return torch.from_numpy(frames[start:end]).to(device=device)
+
+        num_frames = source_frames + pad
         mean_t = torch.as_tensor(mean, dtype=torch.float32, device=device).view(3, 1, 1, 1)
         std_t = torch.as_tensor(std, dtype=torch.float32, device=device).view(3, 1, 1, 1)
         height, width = int(frames.shape[1]), int(frames.shape[2])
@@ -1133,12 +1193,9 @@ class MiniMaxH3VideoVAE(nn.Module, DistributedVaeMixin):
         )
         for start in range(0, num_frames, clip_length):
             end = min(start + clip_length, num_frames)
-            # Frame slices of a C-contiguous (T, H, W, 3) array stay
-            # contiguous, so each clip uploads at uint8 width (4x less host
-            # traffic than the legacy FP32 upload) before the in-place
-            # normalization chain. permute lands on the checkpoint's
-            # (3, T, H, W) layout directly.
-            chunk = torch.from_numpy(frames[start:end]).to(device=device)
+            # The in-place normalization chain; permute lands on the
+            # checkpoint's (3, T, H, W) layout directly.
+            chunk = load_clip(start, end)
             chunk = chunk.permute(3, 0, 1, 2).to(torch.float32).div_(255.0)
             chunk = chunk.sub_(mean_t).div_(std_t)
             out[:, start:end].copy_(chunk)
@@ -1174,8 +1231,14 @@ class MiniMaxH3VideoVAE(nn.Module, DistributedVaeMixin):
                     with self.device_module.device(device):
                         self.device_module.manual_seed(MINIMAX_H3_KEYFRAME_ENCODE_SEED)
                 prepared = None
-                if isinstance(frames, np.ndarray) and not _legacy_encode_prep_enabled():
+                resident = _is_device_uint8_video(frames)
+                if (resident or isinstance(frames, np.ndarray)) and not _legacy_encode_prep_enabled():
                     prepared = self._stream_prepare_video_tensor(frames, parameter.device)
+                if prepared is None and resident:
+                    # The checkpoint's own path only converts host numpy frames.
+                    # Callers that check ``prepares_video_on_device`` first
+                    # pass host frames in that case instead.
+                    frames = np.asarray(frames.cpu().numpy())
                 if prepared is not None:
                     # Tensor inputs already carry the checkpoint's expected
                     # (3, T, H, W) normalized-FP32 contract, so encode_videos
