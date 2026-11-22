@@ -282,6 +282,9 @@ _MODEL_DEPRECATE_REMOVE = (
     "MINICPMO_TOKEN2WAV_TRT",
     "MINICPMO_TOKEN2WAV_TRT_CACHE",
     "MINICPMO_TOKEN2WAV_TRT_DTYPE",
+    # MiniMax-H3: rollback switch for the fused video VAE encoder input chain
+    # (0 = checkpoint encoder forwards); remove once the fused path has shipped.
+    "VLLM_OMNI_H3_VAE_ENCODER_FUSION",
     "VLLM_OMNI_LINGBOT_ACTION_ROOT",
     "VLLM_OMNI_VAE_ENCODE_LEGACY_PREP",
     "VLLM_OMNI_VAE_LEGACY_TEMPORAL",
