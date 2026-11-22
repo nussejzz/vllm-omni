@@ -282,6 +282,9 @@ _MODEL_DEPRECATE_REMOVE = (
     "MINICPMO_TOKEN2WAV_TRT",
     "MINICPMO_TOKEN2WAV_TRT_CACHE",
     "MINICPMO_TOKEN2WAV_TRT_DTYPE",
+    # MiniMax-H3: rollback switch for the reproducible audio VAE waveform decode
+    # (0 = checkpoint transposed-convolution upsamplers); remove once shipped.
+    "VLLM_OMNI_H3_DETERMINISTIC_AUDIO",
     "VLLM_OMNI_LINGBOT_ACTION_ROOT",
     "VLLM_OMNI_VAE_ENCODE_LEGACY_PREP",
     "VLLM_OMNI_VAE_LEGACY_TEMPORAL",
