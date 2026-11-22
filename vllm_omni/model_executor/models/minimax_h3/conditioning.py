@@ -623,6 +623,16 @@ class MiniMaxH3EncoderMediaInput:
                 tensors.append(guide.audio[0])
         return tensors
 
+    @staticmethod
+    def video_tensor_slots(metadata: Mapping[str, Any]) -> range:
+        """Indices of the ``videos`` entries in the ``to_mm_tensors`` list.
+
+        Reference videos directly follow the images, ahead of every audio,
+        edit, and timeline-guide tensor.
+        """
+        image_count = int(metadata.get("image_count", 0))
+        return range(image_count, image_count + int(metadata.get("video_count", 0)))
+
     def to_metadata(self) -> dict[str, Any]:
         metadata = {
             "audio_mode": self.audio_mode,
