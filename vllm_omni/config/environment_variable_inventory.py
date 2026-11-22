@@ -285,6 +285,15 @@ _MODEL_DEPRECATE_REMOVE = (
     # MiniMax-H3: rollback switch for the reproducible audio VAE waveform decode
     # (0 = checkpoint transposed-convolution upsamplers); remove once shipped.
     "VLLM_OMNI_H3_DETERMINISTIC_AUDIO",
+    # MiniMax-H3: transitional rollback switch for direct reference-video
+    # frame decoding (0 = the lossless prepared.mp4 round trip).
+    "VLLM_OMNI_H3_REFERENCE_DECODE_WORKERS",
+    # MiniMax-H3: rollback switch for resident stage-boundary allocator caching
+    # (force = empty_cache at every stage boundary).
+    "VLLM_OMNI_H3_STAGE_CACHE_RELEASE",
+    # MiniMax-H3: rollback switch for the fused video VAE encoder input chain
+    # (0 = checkpoint encoder forwards); remove once the fused path has shipped.
+    "VLLM_OMNI_H3_VAE_ENCODER_FUSION",
     "VLLM_OMNI_LINGBOT_ACTION_ROOT",
     "VLLM_OMNI_VAE_ENCODE_LEGACY_PREP",
     "VLLM_OMNI_VAE_LEGACY_TEMPORAL",

@@ -24,6 +24,7 @@ from .pipeline_minimax_h3 import (
     MiniMaxH3Pipeline,
     _MiniMaxH3EncodedOutput,
     _prepare_minimax_h3_video_output,
+    _stage_cache_release_mode,
     get_minimax_h3_post_process_func,
 )
 from .vae import MiniMaxH3AudioVAE, MiniMaxH3VideoVAE
@@ -94,6 +95,13 @@ class MiniMaxH3DecoderPipeline(
             trust_remote_code=od_config.trust_remote_code,
         )
         self.vae = self.video_vae
+        # The decoder stage can share its devices with the DiT and encoder
+        # stage processes (minimax_h3_disaggregated_decode), whose allocators
+        # cannot reclaim pages this process keeps cached, so its stage
+        # boundaries keep the forced release (see _release_stage_cache). The
+        # rollback switch is still validated, as in the main pipeline.
+        _stage_cache_release_mode()
+        self._stage_allocator_cache = None
         self.weights_sources = []
         self.setup_diffusion_pipeline_profiler(
             enable_diffusion_pipeline_profiler=od_config.enable_diffusion_pipeline_profiler
