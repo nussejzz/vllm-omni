@@ -288,6 +288,9 @@ _MODEL_DEPRECATE_REMOVE = (
     # MiniMax-H3: rollback switch for resident stage-boundary allocator caching
     # (force = empty_cache at every stage boundary).
     "VLLM_OMNI_H3_STAGE_CACHE_RELEASE",
+    # MiniMax-H3: rollback switch for the fused video VAE encoder input chain
+    # (0 = checkpoint encoder forwards); remove once the fused path has shipped.
+    "VLLM_OMNI_H3_VAE_ENCODER_FUSION",
     "VLLM_OMNI_LINGBOT_ACTION_ROOT",
     "VLLM_OMNI_VAE_ENCODE_LEGACY_PREP",
     "VLLM_OMNI_VAE_LEGACY_TEMPORAL",
