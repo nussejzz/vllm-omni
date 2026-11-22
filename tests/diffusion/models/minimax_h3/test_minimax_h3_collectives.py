@@ -6,6 +6,7 @@ import time
 from datetime import timedelta
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 import torch
 import torch.distributed as dist
@@ -35,9 +36,13 @@ def _collective_worker(rank, rendezvous, backend):
 
         class VisualCodec:
             fail = False
+            device_prep = True
 
             def is_distributed_enabled(self):
                 return True
+
+            def prepares_video_on_device(self):
+                return self.device_prep
 
             def collective(self):
                 value = torch.ones(1, device=device)
@@ -52,6 +57,7 @@ def _collective_worker(rank, rendezvous, backend):
             def encode_video(self, frames):
                 self.collective()
                 assert frames.shape == (4, 32, 32, 3)
+                self.received = frames
                 if self.fail and rank == 1:
                     raise ValueError("codec failed on rank 1")
                 return torch.full((1, 96), 2.0), (1, 2, 2)
@@ -117,6 +123,17 @@ def _collective_worker(rank, rendezvous, backend):
         )
         torch.testing.assert_close(conditioning.audio_condition.cpu(), torch.full((160, 32), 3.0))
         assert conditioning.audio_condition_lengths == (80,)
+        # Rank 1 keeps the broadcast reference video on the device unless the
+        # video VAE cannot normalize device frames (legacy prep, no contract).
+        received = model.video_vae.received
+        if rank == 1 and backend == "nccl":
+            assert isinstance(received, torch.Tensor) and received.device == device
+        else:
+            assert isinstance(received, np.ndarray)
+        model.video_vae.device_prep = False
+        model._encode_local_media(media)
+        assert isinstance(model.video_vae.received, np.ndarray)
+        model.video_vae.device_prep = True
 
         model.video_vae.fail = True
         with pytest.raises(OmniClientError, match="codec failed on rank 1"):
