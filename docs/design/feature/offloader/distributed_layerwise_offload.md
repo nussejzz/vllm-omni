@@ -210,6 +210,21 @@ topologies and platforms receive the same bounded policy but are not claimed
 performance targets; other DLO models remain unchanged unless they explicitly
 adopt it.
 
+A fully resident MiniMax-H3 pipeline (no offload strategy, no HSDP) on a
+discrete CUDA device applies a bounded policy at its encode, decode, and
+output stage boundaries instead of an unconditional `empty_cache`. It keeps
+idle blocks while they are at most 25% of device capacity and at least 25% of
+the device is physically free, a stricter free bound than the component
+cache's 5%. The next stage can reuse part of the retained blocks. The rest
+raises the reserved peak, and the process keeps the blocks mapped between
+requests. Without `expandable_segments`, the out-of-memory retry cannot
+return free space inside a retained segment that a later allocation has
+split, so a stage that fits after a forced release can still run out of
+memory. The free bound keeps retention away from deployments near device
+capacity but does not rule this out. With a DLO component cache, any offload
+strategy, HSDP, an integrated device, the decoder-only stage, or another
+platform, those boundaries keep the forced release.
+
 ### Final-layout Host Weight Runtime consumer
 
 > **Status:** PR2 landed in
