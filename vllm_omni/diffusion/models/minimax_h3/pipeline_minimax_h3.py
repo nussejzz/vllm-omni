@@ -507,7 +507,7 @@ MINIMAX_H3_STAGE_CACHE_RELEASE_ENV = "VLLM_OMNI_H3_STAGE_CACHE_RELEASE"
 
 
 def _force_stage_cache_release() -> bool:
-    mode = os.environ.get(MINIMAX_H3_STAGE_CACHE_RELEASE_ENV, "").strip()
+    mode = os.environ.get(MINIMAX_H3_STAGE_CACHE_RELEASE_ENV, "").strip().lower()
     if mode not in ("", "bounded", "force"):
         raise ValueError(f"{MINIMAX_H3_STAGE_CACHE_RELEASE_ENV} must be 'bounded' or 'force', got {mode!r}")
     return mode == "force"
