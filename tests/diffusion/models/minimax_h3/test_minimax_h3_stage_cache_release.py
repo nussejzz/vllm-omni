@@ -99,7 +99,7 @@ def test_capped_process_keeps_forced_release(device, fraction, released):
     assert device.released == released
 
 
-@pytest.mark.parametrize(("mode", "resident"), [(None, True), (" bounded ", True), ("force", False)])
+@pytest.mark.parametrize(("mode", "resident"), [(None, True), (" Bounded ", True), ("FORCE", False)])
 def test_release_mode(monkeypatch, device, mode, resident):
     if mode is not None:
         monkeypatch.setenv(_ENV, mode)
@@ -134,7 +134,7 @@ def test_resident_policy_declines_off_discrete_cuda(device, is_cuda, integrated,
 
 @pytest.mark.parametrize("fields", [{}, {"enable_cpu_offload": True}], ids=["resident", "offload"])
 def test_resident_policy_rejects_unknown_mode(monkeypatch, device, fields):
-    monkeypatch.setenv(_ENV, "Force")
+    monkeypatch.setenv(_ENV, "forced")
     with pytest.raises(ValueError, match=_ENV):
         _policy(**fields)
 
@@ -145,6 +145,6 @@ def test_decoder_stage_keeps_forced_release(monkeypatch, device, tmp_path):
 
 
 def test_decoder_stage_rejects_unknown_mode(monkeypatch, tmp_path):
-    monkeypatch.setenv(_ENV, "Force")
+    monkeypatch.setenv(_ENV, "forced")
     with pytest.raises(ValueError, match=_ENV):
         _decoder(monkeypatch, tmp_path)
