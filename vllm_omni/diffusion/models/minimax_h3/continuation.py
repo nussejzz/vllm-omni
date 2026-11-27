@@ -69,7 +69,7 @@ class LatentPrefix:
     overlap_frames: int
 
 
-SEAM_PINS = ("none", "all", "chunk", "only")
+SEAM_PINS = ("none", "all", "chunk", "only", "video")
 SEAM_CLOCKS = ("global", "window")
 SEAM_LOOKAHEADS = (0, 17, 34)
 SEAM_MIN_SEED_STRIDE = 10007
@@ -300,12 +300,12 @@ def seam_window_args(
         if chunk:
             audio_count = _audio_t(window.start + _CHUNK_FRAMES) - window.audio_start
         video = minimax_h3_patchify_video_latent(video_tail[:, :, :count], patch_size=(1, 2, 2))
-        audio = minimax_h3_pack_audio_latent(audio_tail[..., :audio_count])
-        steps = torch.arange(audio_count, device=audio.device)
-        args["pins"] = (
-            (torch.arange(video.shape[0], device=video.device), video, count),
-            (torch.cat((steps, steps + window.audio_end - window.audio_start)), audio, 1),
-        )
+        audio_pin = None
+        if seam.pin != "video":
+            audio = minimax_h3_pack_audio_latent(audio_tail[..., :audio_count])
+            steps = torch.arange(audio_count, device=audio.device)
+            audio_pin = (torch.cat((steps, steps + window.audio_end - window.audio_start)), audio, 1)
+        args["pins"] = ((torch.arange(video.shape[0], device=video.device), video, count), audio_pin)
     return args
 
 
@@ -406,7 +406,7 @@ def diffuse_continuation(
     # anchored after the longest prefix so text length cannot shift AV time.
     media_time_origin = max(item[0].shape[0] for item in text_conditioning) if text_conditioning else None
     video, audio = (prefix.video, prefix.audio) if prefix is not None else (None, None)
-    if prefix is not None and seam is not None and seam.pin != "none" and not lookahead:
+    if prefix is not None and seam is not None and seam.pin not in ("none", "video") and not lookahead:
         end = prefix.start_frame + prefix.overlap_frames
         if _audio_t(end) * 3 > end * 5:
             audio = audio[..., :-1]

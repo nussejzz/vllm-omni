@@ -447,7 +447,7 @@ def _condition_rows(call):
     return call["video_rows"][~call["update_mask"]]
 
 
-@pytest.mark.parametrize("pin", ["all", "chunk", "only"])
+@pytest.mark.parametrize("pin", ["all", "chunk", "only", "video"])
 def test_pipeline_diffuse_holds_the_tail_next_to_condition_rows(pin):
     base_outputs, base_calls = _pipeline_windows(SeamOptions(), 532)
     outputs, calls = _pipeline_windows(SeamOptions(pin=pin), 532)
@@ -459,7 +459,7 @@ def test_pipeline_diffuse_holds_the_tail_next_to_condition_rows(pin):
     tail_v, tail_a = base_outputs[0][0][:, :, -7:], base_outputs[0][1][..., -window.overlap_audio_t :]
     video, audio = outputs[1]
     assert torch.equal(video[:, :, :count], tail_v[:, :, :count])
-    assert torch.equal(audio[..., :audio_count], tail_a[..., :audio_count])
+    assert torch.equal(audio[..., :audio_count], tail_a[..., :audio_count]) == (pin != "video")
     assert not torch.equal(base_outputs[1][0][:, :, :count], tail_v[:, :, :count])
     if pin != "only":
         for call, base in zip(calls[6:], base_calls[6:], strict=True):
@@ -1073,3 +1073,27 @@ def test_chunk_pin_behind_a_prefix_keeps_cumulative_lengths(end, total):
     assert torch.equal(video[:, :, :keep_v], expected_v[:, :, :keep_v])
     assert torch.equal(audio[..., :keep_a], expected_a[..., :keep_a])
     assert (video.shape[2] == keep_v) == (audio.shape[-1] == keep_a) == (total == 124)
+
+
+def test_video_pin_leaves_the_audio_to_the_guide():
+    window = ContinuationWindow(255, 532, 22)
+    generator = torch.Generator().manual_seed(11)
+    video_tail = torch.randn(1, 24, 7, LATENT_H, LATENT_W, generator=generator)
+    audio_tail = torch.randn(2, 32, window.overlap_audio_t, generator=generator)
+    video_only = seam_window_args(SeamOptions(pin="video"), {"seed": 0}, window, 1, video_tail, audio_tail)
+    both = seam_window_args(SeamOptions(pin="all"), {"seed": 0}, window, 1, video_tail, audio_tail)
+    (rows, values, groups), audio_pin = video_only["pins"]
+    assert audio_pin is None and groups == both["pins"][0][2] == 7
+    assert torch.equal(rows, both["pins"][0][0]) and torch.equal(values, both["pins"][0][1])
+
+
+@pytest.mark.parametrize("end", [124, 141])
+def test_video_pin_keeps_the_whole_prefix_audio_behind_the_guide(end):
+    prefix, calls, outputs, video, audio = _run_hop(end, SeamOptions(pin="video"))
+    (call,), ((sampled_video, sampled_audio),) = calls, outputs
+    kept = prefix.audio.shape[-1]
+    assert call["pins"][1] is None and call["pins"][0][2] == 7
+    assert call["audio_condition_lengths"][0] == kept
+    assert torch.equal(call["audio_condition"], minimax_h3_pack_audio_latent(prefix.audio))
+    assert torch.equal(audio, torch.cat((prefix.audio, sampled_audio[..., kept:]), dim=-1))
+    assert torch.equal(video, torch.cat((prefix.video, sampled_video[:, :, 7:]), dim=2))
