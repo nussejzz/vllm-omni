@@ -183,27 +183,38 @@ def test_pika_ref2va_unlocks_continuation_only_with_h3_seam(extra):
 
 
 @pytest.mark.parametrize("extra", _CONTINUATIONS)
-def test_pika_fl2va_rejects_continuation_exactly_as_before(extra):
+def test_pika_fl2va_unlocks_t2va_continuation_only_with_h3_seam(extra):
     messages = []
-    for seam in (None, {}, {"pin": "all"}):
-        request = dict(extra) if seam is None else {**extra, "h3_seam": seam}
+    for request in (dict(extra), {**extra, "h3_seam": None}):
         with pytest.raises(ValueError) as info:
             _spec("fl2va").check_request(_sampling(extra_args=request), "t2va")
         messages.append(str(info.value))
     assert len(set(messages)) == 1
+    for seam in ({}, {"pin": "all"}):
+        _spec("fl2va").check_request(_sampling(extra_args={**extra, "h3_seam": seam}), "t2va")
 
 
 @pytest.mark.parametrize("seam", [{}, {"pin": "chunk"}, {"pins": 1}, {"seed_stride": 5}, []])
-@pytest.mark.parametrize("task,extra", [("t2va", {"continue_from": "a"}), ("fl2va", {})])
-def test_pika_fl2va_pipeline_rejects_exactly_as_before(task, extra, seam):
+def test_pika_fl2va_keyframe_pipeline_rejects_exactly_as_before(seam):
     pipeline, calls, _ = _pipeline()
     pipeline._pika_spec = _spec("fl2va")
     messages = []
-    for request in (extra, {**extra, "h3_seam": seam}):
+    for request in ({}, {"h3_seam": seam}):
         with pytest.raises(OmniClientError) as info:
-            _run(pipeline, _conditioning(task, 141), dict(request))
+            _run(pipeline, _conditioning("fl2va", 141), dict(request))
         messages.append(str(info.value))
     assert messages[0] == messages[1] and not calls
+
+
+@pytest.mark.parametrize("seam", [{"pin": "chunk"}, {"pins": 1}, {"seed_stride": 5}, []])
+def test_pika_fl2va_rejects_invalid_t2va_seams_before_diffusion(seam):
+    pipeline, calls, _ = _pipeline()
+    pipeline._pika_spec = _spec("fl2va")
+    with pytest.raises(OmniClientError, match="continue_from"):
+        _run(pipeline, _conditioning("t2va", 141), {"continue_from": "a"})
+    with pytest.raises(OmniClientError):
+        _run(pipeline, _conditioning("t2va", 141), {"continue_from": "a", "h3_seam": seam})
+    assert not calls
 
 
 @pytest.mark.parametrize("continuation", [{"continue_from": "clip-123"}, {"long_video_mode": "continuation"}])
@@ -742,8 +753,17 @@ def test_pika_pipeline_runs_continuation_only_with_h3_seam():
     assert len(calls) == 5 and all(call["seam"] == SeamOptions() and "pins" not in call for call in calls[2:])
     pipeline._pika_spec = _spec("fl2va")
     with pytest.raises(OmniClientError, match="continue_from"):
-        _run(pipeline, _conditioning("t2va", 141), {"continue_from": "a", "h3_seam": {}})
+        _run(pipeline, _conditioning("t2va", 141), {"continue_from": "a"})
     assert len(calls) == 5
+    video, _ = _run(
+        pipeline, _conditioning("t2va", 141), {"continue_from": "a", "h3_seam": {"pin": "all", "clock": "window"}}
+    )
+    call = calls[5]
+    assert call["seam"] == SeamOptions(pin="all", clock="window") and call["pika"] is pipeline._pika_spec
+    assert call["temporal_offset"] == 0.0 and call["guide_blocks"][0]["kind"] == "video_audio"
+    assert call["guide_blocks"][0]["ref_audio_t"] == 36
+    assert call["pins"][0][0].numel() == 7 * (LATENT_H // 2) * (LATENT_W // 2)
+    assert video.shape[1] == 119
 
 
 def _local_pipeline(task):

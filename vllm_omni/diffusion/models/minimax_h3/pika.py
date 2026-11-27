@@ -69,8 +69,9 @@ PIKA_NUMERICS_POLICY = {"ref2va": "fp32_conditioning_v1", "fl2va": "bf16_conditi
 # is ported: Pika's keyframe conditioning (source center-crop + LANCZOS
 # keyframes, bf16-rounded keyframe anchors noised from the augmentation stream)
 # is not, so H3's own keyframe path is rejected rather than served under the
-# Pika contract. A t2va request has no visual condition, so the adapter's
-# bf16_conditioning_v1 policy only fixes the (already bf16) prompt embeddings.
+# Pika contract. A plain t2va request has no visual condition, so the adapter's
+# bf16_conditioning_v1 policy only fixes the (already bf16) prompt embeddings; an
+# h3_seam continuation's frame-0 guide is rounded to bf16 by the same policy.
 PIKA_REQUEST_TASKS = {"ref2va": frozenset({"ref2va"}), "fl2va": frozenset({"t2va"})}
 PIKA_SERVED_TASKS = frozenset(PIKA_REQUEST_TASKS)
 
@@ -157,7 +158,7 @@ class PikaSpec:
                 raise ValueError(f"{self.name} requires {key}={value:g} (or omitted), got {raw!r}")
         if extra.get("sampler") not in (None, "renoise"):
             raise ValueError(f"{self.name} uses its own re-noising sampler; remove sampler={extra['sampler']!r}")
-        seam = self.task == "ref2va" and extra.get("h3_seam") is not None
+        seam = extra.get("h3_seam") is not None
         continuation = extra.get("long_video_mode", "full") != "full" or extra.get("continuation_prompts") is not None
         if continuation and not seam:
             raise ValueError(f"{self.name} generates full clips; continuation is not supported")
