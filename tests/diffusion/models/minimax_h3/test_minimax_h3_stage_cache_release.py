@@ -142,9 +142,3 @@ def test_resident_policy_rejects_unknown_mode(monkeypatch, device, fields):
 def test_decoder_stage_keeps_forced_release(monkeypatch, device, tmp_path):
     _decoder(monkeypatch, tmp_path)._release_stage_cache()
     assert device.released == 1
-
-
-def test_decoder_stage_rejects_unknown_mode(monkeypatch, tmp_path):
-    monkeypatch.setenv(_ENV, "forced")
-    with pytest.raises(ValueError, match=_ENV):
-        _decoder(monkeypatch, tmp_path)

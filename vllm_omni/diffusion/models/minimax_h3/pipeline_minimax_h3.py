@@ -527,18 +527,14 @@ def _register_dlo_component_cache(cache: BoundedAllocatorCache, *components: Any
 MINIMAX_H3_STAGE_CACHE_RELEASE_ENV = "VLLM_OMNI_H3_STAGE_CACHE_RELEASE"
 
 
-def _force_stage_cache_release() -> bool:
-    mode = os.environ.get(MINIMAX_H3_STAGE_CACHE_RELEASE_ENV, "").strip().lower()
-    if mode not in ("", "bounded", "force"):
-        raise ValueError(f"{MINIMAX_H3_STAGE_CACHE_RELEASE_ENV} must be 'bounded' or 'force', got {mode!r}")
-    return mode == "force"
-
-
 def _resident_stage_allocator_cache(
     od_config: OmniDiffusionConfig, device: torch.device
 ) -> BoundedAllocatorCache | None:
+    mode = os.environ.get(MINIMAX_H3_STAGE_CACHE_RELEASE_ENV, "").strip().lower()
+    if mode not in ("", "bounded", "force"):
+        raise ValueError(f"{MINIMAX_H3_STAGE_CACHE_RELEASE_ENV} must be 'bounded' or 'force', got {mode!r}")
     if (
-        _force_stage_cache_release()
+        mode == "force"
         or offload_enabled(od_config)
         or od_config.parallel_config.use_hsdp
         or device.type != "cuda"
@@ -2289,7 +2285,8 @@ class MiniMaxH3Pipeline(
                 )
                 rows.append(video_rows)
                 shapes.extend(video_shapes)
-        # The latents are extracted; the encode's input/staging pages are idle.
+        # The latents are extracted; the encode's input/staging pages are idle
+        # and must not stay mapped through the denoise and decode peaks.
         if needs_video_vae:
             self._release_stage_cache()
         return (torch.cat(rows) if rows else None), shapes
@@ -3049,8 +3046,9 @@ class MiniMaxH3Pipeline(
         height: int,
         width: int,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        # Denoise just ended. Decoding needs only the ViT decoder half of the
-        # VAE, so the CNN encoder stays off the device.
+        # Denoise just ended: its freed activation pages must not stay mapped
+        # through the VAE decode peak. Decoding needs only the ViT decoder
+        # half of the VAE, so the CNN encoder stays off the device.
         self._release_stage_cache()
         with self._component_on_device(self.video_vae.decoder_component):
             with current_omni_platform.create_autocast_context(
@@ -4786,7 +4784,8 @@ class MiniMaxH3Pipeline(
                     video = self._offload_model_cpu_stage_output(_prepare_minimax_h3_video_output(video))
                     videos.append(video)
                     # The FP32 decoded frames are quantized into the appended uint8
-                    # tensor; drop the reference.
+                    # tensor; drop the reference and return the idle pages instead of
+                    # holding them through the next output's denoise/decode.
                     del video
                     self._release_stage_cache()
                     audios.append(audio)
