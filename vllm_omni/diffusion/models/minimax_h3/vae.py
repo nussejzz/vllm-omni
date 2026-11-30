@@ -7,6 +7,7 @@ from __future__ import annotations
 import importlib
 import json
 import os
+import types
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from pathlib import Path
@@ -45,6 +46,8 @@ MINIMAX_H3_AUDIO_CHANNELS = 2
 # Escape hatch back to the checkpoint's whole-video numpy preparation path.
 _VAE_ENCODE_LEGACY_PREP_ENV = "VLLM_OMNI_VAE_ENCODE_LEGACY_PREP"
 
+_DETERMINISTIC_AUDIO_DECODE_ENV = "VLLM_OMNI_H3_DETERMINISTIC_AUDIO"
+
 
 logger = init_logger(__name__)
 
@@ -80,6 +83,15 @@ def _minimax_h3_keyframe_encode_context(
 def _legacy_encode_prep_enabled() -> bool:
     value = os.environ.get(_VAE_ENCODE_LEGACY_PREP_ENV, "0")
     return value.strip().lower() not in ("", "0", "false", "off")
+
+
+def _deterministic_audio_decode_enabled() -> bool:
+    value = os.environ.get(_DETERMINISTIC_AUDIO_DECODE_ENV, "1").strip().lower()
+    if value in ("", "1", "true", "on"):
+        return True
+    if value in ("0", "false", "off"):
+        return False
+    raise ValueError(f"{_DETERMINISTIC_AUDIO_DECODE_ENV} must be 0 or 1, got {value!r}")
 
 
 def _load_component_config(component_path: str) -> dict[str, Any]:
@@ -303,6 +315,97 @@ class _AudioVAEDeterminismContext(AbstractContextManager):
         backends.cuda.enable_mem_efficient_sdp(memory_efficient)
         backends.cuda.enable_math_sdp(math_sdp)
         return False
+
+
+def _polyphase_upsample1d_forward(self: Any, x: torch.Tensor) -> torch.Tensor:
+    channels = int(x.shape[1])
+    ratio = int(self.ratio)
+    key = (channels, x.device, x.dtype)
+    cached = self.__dict__.get("_polyphase_weight")
+    if cached is None or cached[0] != key:
+        kernel = self.filter.reshape(-1).to(device=x.device, dtype=x.dtype)
+        phases = torch.stack([kernel[phase::ratio].flip(0) for phase in range(ratio)])
+        cached = (key, phases.repeat(channels, 1).unsqueeze(1).contiguous())
+        self.__dict__["_polyphase_weight"] = cached
+    weight = cached[1]
+    taps = int(weight.shape[-1])
+    x = nn.functional.pad(x, (self.pad, self.pad), mode="replicate")
+    phased = nn.functional.conv1d(nn.functional.pad(x, (taps - 1, taps - 1)), weight, groups=channels)
+    batch, _, steps = phased.shape
+    upsampled = ratio * phased.view(batch, channels, ratio, steps).transpose(2, 3).reshape(batch, channels, -1)
+    return upsampled[..., self.pad_left : -self.pad_right]
+
+
+def _polyphase_upsample1d_supported(module: Any) -> bool:
+    try:
+        ratio = int(module.ratio)
+        kernel = module.filter
+        return (
+            ratio >= 1
+            and int(module.stride) == ratio
+            and isinstance(kernel, torch.Tensor)
+            and kernel.ndim == 3
+            and tuple(kernel.shape[:2]) == (1, 1)
+            and int(kernel.shape[-1]) % ratio == 0
+            and int(module.pad) >= 0
+            and int(module.pad_left) > 0
+            and int(module.pad_right) > 0
+        )
+    except (AttributeError, TypeError, ValueError):
+        return False
+
+
+def _install_polyphase_upsample(remote: nn.Module) -> tuple[int, int]:
+    installed = found = 0
+    for name, module in remote.named_modules():
+        if type(module).__name__ != "UpSample1d":
+            continue
+        found += 1
+        if not _polyphase_upsample1d_supported(module):
+            logger.debug("MiniMax-H3 audio VAE keeps the checkpoint UpSample1d for %s: unsupported layout", name)
+            continue
+        try:
+            twin = types.SimpleNamespace(
+                ratio=module.ratio,
+                stride=module.stride,
+                pad=module.pad,
+                pad_left=module.pad_left,
+                pad_right=module.pad_right,
+                filter=module.filter.detach().to(device="cpu", dtype=torch.float64),
+            )
+            probe = torch.linspace(-1.0, 1.0, 3 * 37, dtype=torch.float64, device="cpu").sin().view(1, 3, 37)
+            with torch.no_grad():
+                expected = type(module).forward(twin, probe)
+                actual = _polyphase_upsample1d_forward(twin, probe)
+            matches = actual.shape == expected.shape and torch.allclose(actual, expected, rtol=1e-10, atol=1e-12)
+        except (AttributeError, RuntimeError, TypeError, ValueError) as exc:
+            logger.warning(
+                "MiniMax-H3 audio VAE keeps the checkpoint UpSample1d for %s: self-check raised %r",
+                name,
+                exc,
+            )
+            continue
+        if not matches:
+            logger.warning("MiniMax-H3 audio VAE keeps the checkpoint UpSample1d for %s: self-check mismatch", name)
+            continue
+        module.__dict__.pop("_polyphase_weight", None)
+        module.forward = types.MethodType(_polyphase_upsample1d_forward, module)
+        installed += 1
+    return installed, found
+
+
+@contextmanager
+def _deterministic_cudnn_context(device: torch.device) -> Iterator[None]:
+    if device.type != "cuda":
+        yield
+        return
+    cudnn = torch.backends.cudnn
+    previous = cudnn.deterministic
+    cudnn.deterministic = True
+    try:
+        yield
+    finally:
+        cudnn.deterministic = previous
 
 
 class _VideoVAEPartProxy(nn.Module):
@@ -1448,6 +1551,23 @@ class MiniMaxH3AudioVAE(nn.Module):
             )
         self.model = self.remote.model
         self.sample_rate = int(self.config_dict["sample_rate"])
+        self._deterministic_decode = (
+            not self.encode_only
+            and _deterministic_audio_decode_enabled()
+            and device.type == "cuda"
+            and current_omni_platform.is_cuda()
+        )
+        if self._deterministic_decode:
+            installed, found = _install_polyphase_upsample(self.remote)
+            if installed == found:
+                logger.info("MiniMax-H3 audio VAE: deterministic decode with %d polyphase upsamplers", installed)
+            else:
+                logger.warning(
+                    "MiniMax-H3 audio VAE: polyphase upsampler installed on %d of %d UpSample1d modules; "
+                    "the others keep the checkpoint's transposed convolution",
+                    installed,
+                    found,
+                )
 
     def load_to_device(self) -> None:
         if self._stager is not None:
@@ -1537,9 +1657,14 @@ class MiniMaxH3AudioVAE(nn.Module):
             device=latent.device,
             dtype=latent.dtype,
         ).view(1, channels, 1)
+        deterministic = (
+            _deterministic_cudnn_context(latent.device)
+            if getattr(self, "_deterministic_decode", False)
+            else nullcontext()
+        )
         # The remote decoder's TorchScript activations round differently on
         # their first (unfused) call; keep every request on the same path.
-        with torch.jit.optimized_execution(False):
+        with torch.jit.optimized_execution(False), deterministic:
             waveform = self.remote.decode(latent * std + mean)
         if waveform.ndim != 3 or waveform.shape[1] != 1:
             raise ValueError(f"unexpected decoded audio shape {tuple(waveform.shape)}")
