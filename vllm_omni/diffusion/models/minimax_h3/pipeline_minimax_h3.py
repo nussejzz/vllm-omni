@@ -534,7 +534,7 @@ def _resident_stage_allocator_cache(
     if mode not in ("", "bounded", "force"):
         raise ValueError(f"{MINIMAX_H3_STAGE_CACHE_RELEASE_ENV} must be 'bounded' or 'force', got {mode!r}")
     if (
-        mode == "force"
+        mode != "bounded"
         or offload_enabled(od_config)
         or od_config.parallel_config.use_hsdp
         or device.type != "cuda"
