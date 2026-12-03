@@ -41,7 +41,6 @@ from .test_minimax_h3_seam import (
     _condition_rows,
     _kwargs,
     _MaskedModel,
-    _pipeline_windows,
     _records,
     _seam_lines,
 )
@@ -352,6 +351,17 @@ def _renoise_windows(seam, prefix, audio_t, suffix=None):
     return result, outputs, model.calls
 
 
+_ROW_KEYS = ("video_rows", "audio_rows", "update_mask")
+_PLAIN_DIGESTS_5C277AE5E = (-157.737317, -49.757177, -671.993819, -106.125111, 18.055567)
+
+
+def _digest(*tensors):
+    """Seeded random projection, so the golden tolerates CPU kernel rounding but not a moved row."""
+    flat = torch.cat([tensor.double().flatten() for tensor in tensors])
+    weights = torch.randn(flat.numel(), dtype=torch.float64, generator=torch.Generator().manual_seed(0))
+    return float(flat @ weights)
+
+
 def _hop_102():
     plan = _plan(_random_clip(124, 0, 12), 124)
     suffix = _suffix(_random_clip(124, 204, 13), start=102, num_frames=124)
@@ -371,14 +381,15 @@ def test_renoise_holds_head_and_tail_pins():
         assert torch.equal(_condition_rows(call), _condition_rows(calls[0]))
     assert int((~calls[0]["update_mask"]).sum()) == (7 + 7 + 1) * _FRAME_ROWS
 
-    plain = SeamOptions(pin="video", clock="window")
-    (video, audio), outputs, calls = _renoise_windows(plain, plan.prefix, plan.audio_t)
-    old_outputs, old_calls = _pipeline_windows(plain, 124, window_frames=124, prefix=plan.prefix, audio_t=plan.audio_t)
-    assert all(torch.equal(a, b) for a, b in zip(outputs[0], old_outputs[0], strict=True))
-    assert len(calls) == len(old_calls) == 6
-    for call, old in zip(calls, old_calls, strict=True):
-        assert all(torch.equal(call[key], old[key]) for key in ("video_rows", "audio_rows", "update_mask"))
-    assert not torch.equal(outputs[0][0][:, :, -7:], suffix.video)
+    result, (plain,), calls = _renoise_windows(SeamOptions(pin="video", clock="window"), plan.prefix, plan.audio_t)
+    assert len(calls) == 6 and not torch.equal(plain[0][:, :, -7:], suffix.video)
+    digests = [_digest(*result), _digest(*plain)] + [_digest(*(call[key] for call in calls)) for key in _ROW_KEYS]
+    torch.testing.assert_close(
+        torch.tensor(digests, dtype=torch.float64),
+        torch.tensor(_PLAIN_DIGESTS_5C277AE5E, dtype=torch.float64),
+        rtol=0,
+        atol=1e-3,
+    )
 
 
 def _arange_diffuse(outputs):
