@@ -19,7 +19,7 @@ pytestmark = [pytest.mark.core_model, pytest.mark.cpu, pytest.mark.diffusion]
 @pytest.fixture
 def pipeline(monkeypatch):
     # These CPU tests exercise conditioning, not device allocator cleanup.
-    monkeypatch.setattr(MiniMaxH3Pipeline, "_release_stage_cache", lambda self: None)
+    monkeypatch.setattr(MiniMaxH3Pipeline, "_release_stage_cache", lambda self, *, force=False: None)
     model = object.__new__(MiniMaxH3Pipeline)
     torch.nn.Module.__init__(model)
     model.load_text_encoder = True

@@ -3013,10 +3013,10 @@ class MiniMaxH3Pipeline(
             raise
         finally:
             if not decode_failed:
-                self._release_stage_cache()
+                self._release_stage_cache(force=True)
             else:
                 try:
-                    self._release_stage_cache()
+                    self._release_stage_cache(force=True)
                 except BaseException:
                     logger.exception("Failed to release the stage cache after a failed MP4 decode")
         if not videos:
@@ -3025,7 +3025,7 @@ class MiniMaxH3Pipeline(
             raise ValueError("MiniMax H3 chunked MP4 encoding currently expects one output per decoder")
         return videos[0]
 
-    def _release_stage_cache(self) -> None:
+    def _release_stage_cache(self, *, force: bool = False) -> None:
         """Return idle allocator pages to the device at stage boundaries.
 
         The bounded component cache releases only past its idle-cache bound
@@ -3044,7 +3044,7 @@ class MiniMaxH3Pipeline(
                 logger.exception("Failed to release retained allocator cache at stage boundary")
             return
         stage_cache = getattr(self, "_stage_allocator_cache", None)
-        if stage_cache is not None:
+        if stage_cache is not None and not force:
             stage_cache.release_if_needed(force=torch.cuda.get_per_process_memory_fraction(stage_cache.device) < 1.0)
             return
         current_omni_platform.empty_cache()
@@ -4798,7 +4798,7 @@ class MiniMaxH3Pipeline(
                     # tensor; drop the reference and return the idle pages instead of
                     # holding them through the next output's denoise/decode.
                     del video
-                    self._release_stage_cache()
+                    self._release_stage_cache(force=output_index == num_outputs - 1)
                     audios.append(audio)
         if not self.load_vae_decoder:
             return self._decoder_stage_output(
@@ -5158,7 +5158,7 @@ class MiniMaxH3Pipeline(
             if trim is not None:
                 video, audio = trim_decoded_overlap(video, audio, **trim)
             video = self._offload_model_cpu_stage_output(_prepare_minimax_h3_video_output(video))
-            self._release_stage_cache()
+            self._release_stage_cache(force=True)
         return DiffusionOutput(
             output=(
                 _MiniMaxH3EncodedOutput(video=video, frame_counts=frame_counts) if frame_counts else (video, audio)

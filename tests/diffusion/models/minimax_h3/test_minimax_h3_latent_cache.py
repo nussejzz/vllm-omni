@@ -403,7 +403,7 @@ def _pipeline(*, load_vae_decoder=True):
     pipeline._cache_dit_runtime = SimpleNamespace(prepare=lambda _plan: None)
     pipeline._latent_clip_cache = LatentClipCache(capacity=8)
     pipeline._offload_model_cpu_stage_output = lambda value: value
-    pipeline._release_stage_cache = lambda: None
+    pipeline._release_stage_cache = lambda *, force=False: None
     calls, mp4 = [], []
 
     def diffuse(**kwargs):

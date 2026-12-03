@@ -225,7 +225,7 @@ def test_forward_releases_video_after_quantization_and_before_next_seed(monkeypa
         diffuse=diffuse,
         decode=decode,
         _offload_model_cpu_stage_output=_recording_release(events, releases),
-        _release_stage_cache=lambda: None,
+        _release_stage_cache=lambda *, force=False: None,
     )
     pipeline._file_backed_vaes = MiniMaxH3Pipeline._file_backed_vaes.__get__(pipeline)
     request = SimpleNamespace(prompts=["a prompt"], sampling_params=SimpleNamespace())
@@ -277,7 +277,7 @@ def test_forward_drops_the_decoded_video_before_the_next_seed_diffuses(monkeypat
         diffuse=diffuse,
         decode=decode,
         _offload_model_cpu_stage_output=lambda value: value.clone(),
-        _release_stage_cache=lambda: None,
+        _release_stage_cache=lambda *, force=False: None,
     )
     pipeline._file_backed_vaes = MiniMaxH3Pipeline._file_backed_vaes.__get__(pipeline)
     request = SimpleNamespace(prompts=["a prompt"], sampling_params=SimpleNamespace())
@@ -310,7 +310,7 @@ def test_post_decode_releases_video_after_quantization(monkeypatch):
         load_vae_decoder=True,
         decode=decode,
         _offload_model_cpu_stage_output=_recording_release(events, releases),
-        _release_stage_cache=lambda: None,
+        _release_stage_cache=lambda *, force=False: None,
     )
     state = SimpleNamespace(
         latents=torch.zeros(1),

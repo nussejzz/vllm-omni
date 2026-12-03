@@ -275,11 +275,17 @@ performance targets; other DLO models remain unchanged unless they explicitly
 adopt it.
 
 With `VLLM_OMNI_H3_STAGE_CACHE_RELEASE=bounded`, a fully resident MiniMax-H3
-pipeline (no offload, no HSDP) on a discrete CUDA device keeps idle blocks at
-its stage boundaries while they are at most 25% of device capacity and at
-least 25% of the device is free, trading a higher reserved peak for fewer
-remaps. By default, in other setups, and in processes with a per-process
-memory fraction below 1, the boundaries keep the forced `empty_cache`.
+pipeline (no offload, no file-backed offload, no HSDP) on a discrete CUDA
+device keeps idle blocks after its control-media encode and its FL2VA
+latent-refine keyframe encode, at the start of `decode`, and between two
+outputs' `decode` calls in `forward`, as long as the idle blocks are at most
+25% of device capacity and at least 25% of the device is free. This can raise
+the reserved peak in exchange for fewer remaps. The releases after each
+output's MP4 encode, after the last output's `decode` in `forward`, and at the
+end of `post_decode` stay forced, as with the switch unset. By default, in
+other setups, in the separate decoder stage of a split deployment, and in
+processes with a per-process memory fraction below 1, each of these boundaries
+keeps the forced `empty_cache`.
 
 ### Final-layout Host Weight Runtime consumer
 

@@ -61,7 +61,9 @@ def _stub_pipeline(monkeypatch, events, *, patch_release=True):
     pipeline.device = torch.device("cpu")
     pipeline.od_config = OmniDiffusionConfig(enable_distributed_layerwise_offload=True)
     if patch_release:
-        monkeypatch.setattr(MiniMaxH3Pipeline, "_release_stage_cache", lambda self: events.append(("release", "stage")))
+        monkeypatch.setattr(
+            MiniMaxH3Pipeline, "_release_stage_cache", lambda self, *, force=False: events.append(("release", "stage"))
+        )
     return pipeline, vae, Session
 
 
