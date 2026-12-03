@@ -115,6 +115,7 @@ def test_release_mode(monkeypatch, device, mode, resident):
         pytest.param({"enable_cpu_offload": True}, id="offload"),
         pytest.param({"diffusion_offload_config": {"mode": "layer", "components": ["text_encoder"]}}, id="te-offload"),
         pytest.param({"parallel_config": DiffusionParallelConfig(use_hsdp=True, hsdp_shard_size=1)}, id="hsdp"),
+        pytest.param({"additional_config": {"minimax_h3_file_backed_offload": True}}, id="file-backed"),
     ],
 )
 def test_resident_policy_declines_offload_and_hsdp(device, fields):
