@@ -29,7 +29,7 @@ from vllm_omni.errors import OmniClientError
 from vllm_omni.model_executor.models.minimax_h3.continuation_request import ContinuationRequest
 from vllm_omni.model_executor.models.minimax_h3.long_video import MINIMAX_H3_MAX_CONTINUATION_SECONDS
 
-from .continuation import LatentPrefix, _audio_t, _video_t
+from .continuation import LatentPrefix, LatentSuffix, _audio_t, _video_t
 
 LATENT_CACHE_KEY = "latent_cache_key"
 # ``--additional-config`` key for the cache size in clips; 0 disables it.
@@ -160,6 +160,57 @@ def plan_latent_continuation(
         overlap_frames=overlap,
     )
     return LatentContinuation(prefix=prefix, num_frames=num_frames)
+
+
+def plan_latent_suffix(
+    clip: CachedClip,
+    source: str,
+    *,
+    start_frame: int,
+    num_frames: int,
+    overlap: int,
+    audio_offset: int,
+    latent_h: int,
+    latent_w: int,
+) -> LatentSuffix:
+    """Take the head of ``clip`` that the last ``overlap`` frames of a window at ``start_frame`` repeat."""
+    if tuple(clip.video.shape[-2:]) != (latent_h, latent_w):
+        raise OmniClientError(
+            "MiniMax H3 h3_seam.tail_from requires the same canvas as this request: "
+            f"tail latent {tuple(clip.video.shape[-2:])}, request latent {(latent_h, latent_w)}"
+        )
+    if num_frames - 2 * overlap < 17:
+        raise OmniClientError(
+            "MiniMax H3 h3_seam.tail_from needs a window of at least 2 x continue_overlap_frames + 17 frames, "
+            f"got {num_frames}"
+        )
+    frame_index = num_frames - overlap
+    if frame_index % 3:
+        raise OmniClientError(
+            "MiniMax H3 h3_seam.tail_from needs window - overlap divisible by 3 for the 40 Hz audio grid, "
+            f"got {frame_index}"
+        )
+    tail_start = start_frame + frame_index
+    if clip.start_frame != tail_start:
+        raise OmniClientError(
+            f"MiniMax H3 h3_seam.tail_from={source!r} starts at global frame {clip.start_frame}, but this window's "
+            f"last {overlap} frames start at {tail_start}; regenerate the hop with its original window length "
+            "and overlap"
+        )
+    n = _video_t(overlap)
+    m = _audio_t(tail_start + overlap) - _audio_t(tail_start)
+    if clip.num_frames < overlap or clip.video.shape[2] < n or clip.audio.shape[-1] < m:
+        raise OmniClientError(
+            f"MiniMax H3 h3_seam.tail_from={source!r} is shorter than continue_overlap_frames ({overlap})"
+        )
+    return LatentSuffix(
+        video=clip.video[:, :, :n],
+        audio=clip.audio[..., :m],
+        frame_index=frame_index,
+        overlap_frames=overlap,
+        audio_skip=_audio_t(tail_start + audio_offset) - _audio_t(tail_start),
+        source=source,
+    )
 
 
 def trim_decoded_overlap(

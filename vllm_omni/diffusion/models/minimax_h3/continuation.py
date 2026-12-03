@@ -69,12 +69,27 @@ class LatentPrefix:
     overlap_frames: int
 
 
+@dataclass(frozen=True)
+class LatentSuffix:
+    """Head latents of the next clip that this window's last ``overlap_frames`` frames reproduce."""
+
+    video: torch.Tensor  # [1, C, _video_t(overlap_frames), H, W]
+    audio: torch.Tensor  # [2, C, tail audio latents]
+    frame_index: int  # window-local first tail frame: num_frames - overlap_frames
+    overlap_frames: int
+    audio_skip: int  # leading tail audio latents left to the model
+    source: str
+
+
 SEAM_PINS = ("none", "all", "chunk", "only", "video")
 SEAM_CLOCKS = ("global", "window")
 SEAM_LOOKAHEADS = (0, 17, 34)
 SEAM_MIN_SEED_STRIDE = 10007
 _CHUNK_FRAMES = 17
 _CHUNK_LATENTS = 5
+SEAM_TAIL_PINS = ("video", "all")
+SEAM_TAIL_AUDIO = ("splice", "sampled")
+_TAIL_KEYS = ("tail_pin", "tail_guide", "tail_audio", "tail_audio_offset")
 
 
 @dataclass(frozen=True)
@@ -85,6 +100,11 @@ class SeamOptions:
     lookahead: int = 0
     return_overlap: bool = False
     diag: bool = False
+    tail_from: str | None = None
+    tail_pin: str = "video"
+    tail_guide: bool = True
+    tail_audio: str = "splice"
+    tail_audio_offset: int = 0
 
 
 def resolve_seam(
@@ -149,6 +169,39 @@ def resolve_seam(
             raise OmniClientError(f"MiniMax H3 h3_seam.{name} must be a boolean")
     if seam.return_overlap and not chain:
         raise OmniClientError("MiniMax H3 h3_seam.return_overlap requires continue_from")
+    tail_keys = sorted(set(raw) & set(_TAIL_KEYS))
+    if seam.tail_from is None:
+        if tail_keys:
+            raise OmniClientError(f"MiniMax H3 h3_seam.{'/'.join(tail_keys)} requires h3_seam.tail_from")
+        return seam
+    if not isinstance(seam.tail_from, str) or not seam.tail_from:
+        raise OmniClientError("MiniMax H3 h3_seam.tail_from must be a non-empty video id string")
+    if not chain:
+        raise OmniClientError("MiniMax H3 h3_seam.tail_from requires continue_from")
+    if continuation is not None:
+        raise OmniClientError(
+            "MiniMax H3 h3_seam.tail_from requires a single-window continue_from request "
+            "(no long_video_mode=continuation)"
+        )
+    if seam.tail_from == request.source:
+        raise OmniClientError("MiniMax H3 h3_seam.tail_from must name the next hop, not the continue_from source")
+    if not renoise:
+        raise OmniClientError("MiniMax H3 h3_seam.tail_from requires the re-noising sampler (Pika H3 Flex)")
+    if lookahead:
+        raise OmniClientError("MiniMax H3 h3_seam.tail_from requires h3_seam.lookahead=0")
+    if seam.tail_pin not in SEAM_TAIL_PINS:
+        raise OmniClientError(f"MiniMax H3 h3_seam.tail_pin must be one of {', '.join(SEAM_TAIL_PINS)}")
+    if not isinstance(seam.tail_guide, bool):
+        raise OmniClientError("MiniMax H3 h3_seam.tail_guide must be a boolean")
+    if seam.tail_audio not in SEAM_TAIL_AUDIO:
+        raise OmniClientError(f"MiniMax H3 h3_seam.tail_audio must be one of {', '.join(SEAM_TAIL_AUDIO)}")
+    if seam.tail_pin == "all" and seam.tail_audio == "sampled":
+        raise OmniClientError("MiniMax H3 h3_seam.tail_audio=sampled requires tail_pin=video")
+    offset = seam.tail_audio_offset
+    if isinstance(offset, bool) or not isinstance(offset, int) or not 0 <= offset < request.overlap_frames:
+        raise OmniClientError("MiniMax H3 h3_seam.tail_audio_offset must be an integer in [0, continue_overlap_frames)")
+    if offset and seam.tail_audio != "splice":
+        raise OmniClientError("MiniMax H3 h3_seam.tail_audio_offset requires tail_audio=splice")
     return seam
 
 
@@ -309,6 +362,68 @@ def seam_window_args(
     return args
 
 
+def suffix_window_args(seam: SeamOptions, args: Mapping[str, Any], suffix: LatentSuffix) -> dict[str, Any]:
+    """Pin the window's last latents to the next clip's head and add that head as a tail guide."""
+    n, m, skip = int(suffix.video.shape[2]), int(suffix.audio.shape[-1]), suffix.audio_skip
+    latent_t, audio_t = int(args["latent_t"]), int(args["audio_t"])
+    frame_rows = (int(args["latent_h"]) // 2) * (int(args["latent_w"]) // 2)
+    if latent_t - n != suffix.frame_index // 17 * 5 or audio_t - m != suffix.frame_index * 5 // 3:
+        raise RuntimeError("MiniMax H3 tail latents are off the window grid")
+    video = minimax_h3_patchify_video_latent(suffix.video, patch_size=(1, 2, 2))
+    rows = torch.arange((latent_t - n) * frame_rows, latent_t * frame_rows, device=video.device)
+    head_video, head_audio = args.get("pins") or (None, None)
+    video_pin = (rows, video, n)
+    if head_video is not None:
+        video_pin = (torch.cat((head_video[0], rows)), torch.cat((head_video[1], video)), head_video[2] + n)
+    audio_pin = head_audio
+    if seam.tail_pin == "all":
+        values = minimax_h3_pack_audio_latent(suffix.audio[..., skip:])
+        steps = torch.arange(audio_t - m + skip, audio_t, device=values.device)
+        audio_pin = (torch.cat((steps, steps + audio_t)), values, 1)
+        if head_audio is not None:
+            audio_pin = (torch.cat((head_audio[0], audio_pin[0])), torch.cat((head_audio[1], values)), 1)
+    out: dict[str, Any] = {"pins": (video_pin, audio_pin)}
+    if seam.tail_guide:
+        out.update(_tail_guide_args(args, suffix, video, frame_rows))
+    return out
+
+
+def _tail_guide_args(
+    args: Mapping[str, Any], suffix: LatentSuffix, video: torch.Tensor, frame_rows: int
+) -> dict[str, Any]:
+    blocks = list(args.get("guide_blocks") or [])
+    head = blocks[0] if blocks else {}
+    if head.get("kind") != "video_audio" or head.get("frame_index") != 0:
+        raise RuntimeError("MiniMax H3 tail guide requires the frame-0 continuation guide first")
+    n, m = int(suffix.video.shape[2]), int(suffix.audio.shape[-1])
+    latent_h, latent_w = int(args["latent_h"]), int(args["latent_w"])
+    blocks.insert(
+        1,
+        {
+            "kind": "video_audio",
+            "frame_index": suffix.frame_index,
+            "ref_audio_t": m,
+            "latent_t": n,
+            "latent_h": latent_h,
+            "latent_w": latent_w,
+        },
+    )
+    visual, audio = args["visual_condition"], args["audio_condition"]
+    split_v, split_a = int(head["latent_t"]) * frame_rows, 2 * int(head["ref_audio_t"])
+    tail_audio = minimax_h3_pack_audio_latent(suffix.audio).to(audio)
+    shapes = list(args["visual_condition_shapes"])
+    shapes.insert(1, (n, latent_h, latent_w))
+    lengths = list(args["audio_condition_lengths"])
+    lengths.insert(1, m)
+    return {
+        "guide_blocks": blocks,
+        "visual_condition": torch.cat((visual[:split_v], video.to(visual), visual[split_v:])),
+        "audio_condition": torch.cat((audio[:split_a], tail_audio, audio[split_a:])),
+        "visual_condition_shapes": shapes,
+        "audio_condition_lengths": lengths,
+    }
+
+
 def _seam_record(
     seam: SeamOptions | None, args: Mapping[str, Any], window: ContinuationWindow, index: int, count: int
 ) -> dict[str, Any] | None:
@@ -368,6 +483,46 @@ def _seam_adherence(
     }
 
 
+def _tail_record(
+    seam: SeamOptions, suffix: LatentSuffix, sampled_video: torch.Tensor, sampled_audio: torch.Tensor, *, diag: bool
+) -> dict[str, Any]:
+    n, m = int(suffix.video.shape[2]), int(suffix.audio.shape[-1])
+    latent_t, audio_t = int(sampled_video.shape[2]), int(sampled_audio.shape[-1])
+    record: dict[str, Any] = {
+        "from": suffix.source,
+        "frame_index": suffix.frame_index,
+        "overlap": suffix.overlap_frames,
+        "audio_latents": [audio_t - m, audio_t],
+        "audio_skip": suffix.audio_skip,
+        "pin": seam.tail_pin,
+        "guide": seam.tail_guide,
+        "audio": seam.tail_audio,
+        "video_exact": torch.equal(sampled_video[:, :, -n:].to(suffix.video), suffix.video),
+    }
+    if not diag:
+        return record
+    tail = suffix.video.float()
+    video = sampled_video.to(tail.device).float()
+    head = tail.transpose(0, 2).reshape(n, -1)
+    new = video[:, :, -n:].transpose(0, 2).reshape(n, -1)
+    audio = suffix.audio.float()
+    sampled = sampled_audio.to(audio.device).float()
+    audio_steps = torch.linalg.vector_norm(sampled[..., 1:] - sampled[..., :-1], dim=(0, 1))
+    video_steps = (video[:, :, 1:] - video[:, :, :-1]).transpose(0, 2).reshape(latent_t - 1, -1).norm(dim=1)
+    entry = latent_t - n - 1
+    audio_entry = torch.linalg.vector_norm(audio[..., 0] - sampled[..., audio_t - m - 1])
+    video_entry = (tail[:, :, 0] - video[:, :, entry]).norm()
+    record["adherence"] = {
+        "video": _rounded((new - head).norm(dim=1) / head.norm(dim=1).clamp_min(1e-12)),
+        "audio": round(float((sampled[..., -m:] - audio).norm() / audio.norm().clamp_min(1e-12)), 5),
+    }
+    record["entry"] = {
+        "video_ratio": round(float(video_entry / video_steps[4:entry:5].median().clamp_min(1e-12)), 5),
+        "audio_ratio": round(float(audio_entry / audio_steps[: audio_t - m - 1].median().clamp_min(1e-12)), 5),
+    }
+    return record
+
+
 def diffuse_continuation(
     diffuse: Callable[..., tuple[torch.Tensor, torch.Tensor]],
     kwargs: dict[str, Any],
@@ -376,6 +531,7 @@ def diffuse_continuation(
     overlap_frames: int,
     text_conditioning: Sequence[tuple[torch.Tensor, torch.Tensor]] | None = None,
     prefix: LatentPrefix | None = None,
+    suffix: LatentSuffix | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Denoise fresh windows; retain old latents and append only new suffixes.
 
@@ -400,6 +556,8 @@ def diffuse_continuation(
         origin=origin,
         lookahead=lookahead,
     )
+    if suffix is not None and (seam is None or prefix is None or len(windows) != 1):
+        raise OmniClientError("MiniMax H3 h3_seam.tail_from requires a single continue_from window")
     if text_conditioning is not None and len(text_conditioning) != len(windows):
         raise OmniClientError("MiniMax H3 requires one text conditioning per continuation window")
     # Different prompts have different prefix lengths. Keep the media clock
@@ -432,6 +590,8 @@ def diffuse_continuation(
             args["media_time_origin"] = media_time_origin
         if seam is not None:
             args.update(seam_window_args(seam, kwargs, window, index, video_tail, audio_tail))
+            if suffix is not None:
+                args.update(suffix_window_args(seam, args, suffix))
         logger.info(
             "MiniMax H3 continuation window %d/%d: frames [%d, %d), hidden overlap %d, temporal offset %.6f",
             index + 1,
@@ -451,6 +611,8 @@ def diffuse_continuation(
             record.update(_seam_memory())
             if seam.diag and guided:
                 record["adherence"] = _seam_adherence(sampled_video, sampled_audio, video_tail, audio_tail)
+            if suffix is not None:
+                record["tail"] = _tail_record(seam, suffix, sampled_video, sampled_audio, diag=seam.diag)
             logger.info("MiniMax H3 seam %s", json.dumps(record, separators=(",", ":")))
         if video is None or audio is None:
             video, audio = sampled_video, sampled_audio
@@ -463,6 +625,11 @@ def diffuse_continuation(
                 audio = audio[..., : audio.shape[-1] - tail_a + keep_a]
             video = torch.cat((video, sampled_video[:, :, keep_v:].to(video.device)), dim=2)
             audio = torch.cat((audio, sampled_audio[..., keep_a:].to(audio.device)), dim=-1)
+    if suffix is not None:
+        n, m, skip = int(suffix.video.shape[2]), int(suffix.audio.shape[-1]), suffix.audio_skip
+        video = torch.cat((video[:, :, :-n], suffix.video.to(video)), dim=2)
+        if seam.tail_audio == "splice":
+            audio = torch.cat((audio[..., : audio.shape[-1] - m + skip], suffix.audio[..., skip:].to(audio)), dim=-1)
     assert video is not None and audio is not None
     if video.shape[2] != kwargs["latent_t"] or audio.shape[-1] != kwargs["audio_t"]:
         raise RuntimeError("MiniMax H3 continuation produced inconsistent cumulative AV lengths")
