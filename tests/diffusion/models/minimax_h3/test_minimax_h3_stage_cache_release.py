@@ -45,7 +45,7 @@ class _Device:
 
 @pytest.fixture
 def device(monkeypatch):
-    monkeypatch.delenv(_ENV, raising=False)
+    monkeypatch.setenv(_ENV, "bounded")
     return _Device(monkeypatch)
 
 
@@ -99,9 +99,11 @@ def test_capped_process_keeps_forced_release(device, fraction, released):
     assert device.released == released
 
 
-@pytest.mark.parametrize(("mode", "resident"), [(None, True), (" Bounded ", True), ("FORCE", False)])
+@pytest.mark.parametrize(("mode", "resident"), [(None, False), ("", False), (" Bounded ", True), ("FORCE", False)])
 def test_release_mode(monkeypatch, device, mode, resident):
-    if mode is not None:
+    if mode is None:
+        monkeypatch.delenv(_ENV)
+    else:
         monkeypatch.setenv(_ENV, mode)
     cache = _policy()
     assert (cache.device == _CUDA) if resident else (cache is None)
