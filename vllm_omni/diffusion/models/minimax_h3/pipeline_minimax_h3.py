@@ -536,6 +536,7 @@ def _resident_stage_allocator_cache(
     if (
         mode != "bounded"
         or offload_enabled(od_config)
+        or (od_config.additional_config or {}).get("minimax_h3_file_backed_offload", False)
         or od_config.parallel_config.use_hsdp
         or device.type != "cuda"
         or not current_omni_platform.is_cuda()
