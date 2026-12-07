@@ -219,12 +219,14 @@ from vllm_omni.entrypoints.openai.video.generation.helpers import (
     _cleanup_timeline_guides,
     _cleanup_video,
     _cleanup_video_references,
+    _forget_latent_source,
     _parse_video_form,
     _persist_uploaded_reference,
     _run_video_generation_job,
     _status_code_for_video_failure,
     _unpack_video_generation_result,
     validate_latent_continuation_source,
+    validate_latent_tail_source,
     video_response_from_request,
 )
 from vllm_omni.entrypoints.openai.video.segmentation.helpers import (
@@ -3177,6 +3179,7 @@ async def create_video(
     ref = None
     try:
         continue_from = await validate_latent_continuation_source(handler, request)
+        await validate_latent_tail_source(handler, request)
         ref = video_response_from_request(effective_model_name, request)
         ref.remixed_from_video_id = continue_from
         await VIDEO_STORE.upsert(ref.id, ref)
@@ -3251,6 +3254,7 @@ async def create_video_sync(
     started_at = time.perf_counter()
     try:
         await validate_latent_continuation_source(handler, request)
+        await validate_latent_tail_source(handler, request)
         video_bytes, stage_durations, peak_memory_mb, _action, _video_metadata = _unpack_video_generation_result(
             await asyncio.wait_for(
                 handler.generate_video_bytes(
@@ -3428,6 +3432,7 @@ async def delete_video(video_id: str, raw_request: Request) -> VideoDeleteRespon
         raise HTTPException(status_code=409, detail="Video output not yet available. Please try again later.")
 
     await STORAGE_MANAGER.delete(video_id)
+    _forget_latent_source(raw_request.app.state.openai_serving_video, video_id)
     await VIDEO_STORE.pop(video_id)
     return VideoDeleteResponse(id=job.id, deleted=True)
 

@@ -12,8 +12,11 @@ those output coordinates onto the window the model samples.
 
 from __future__ import annotations
 
+import os
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 from vllm_omni.errors import OmniClientError
@@ -24,6 +27,31 @@ DEFAULT_CONTINUE_OVERLAP_FRAMES = 22
 # The hidden overlap sits on the 17n+5 grid, so the new frames after it come in
 # whole 17-frame groups of five latents each.
 _NEW_FRAME_GROUP = 17
+LATENT_CACHE_DIR_CONFIG = "latent_cache_dir"
+LATENT_CACHE_DIR_ENV = "H3_LATENT_CACHE_DIR"
+_KEY = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}")
+
+
+def latent_cache_dir(additional_config: Mapping[str, object] | None) -> Path | None:
+    """The directory clips persist to, from ``--additional-config`` or else ``$H3_LATENT_CACHE_DIR``.
+
+    The diffusion workers and the video API both resolve it here. An API whose
+    diffusion stage runs out of process sees no ``additional_config`` and reads
+    only the environment variable, so such deployments must set it.
+    """
+    value = (additional_config or {}).get(LATENT_CACHE_DIR_CONFIG) or os.environ.get(LATENT_CACHE_DIR_ENV) or None
+    if value is None:
+        return None
+    if not isinstance(value, str) or not os.path.isabs(value):
+        raise ValueError(f"{LATENT_CACHE_DIR_CONFIG} must be an absolute path, got {value!r}")
+    return Path(value)
+
+
+def persisted_clip_path(directory: Path | None, key: str, suffix: str = ".pt") -> Path | None:
+    """Where a clip's latents persist under ``directory``; None for keys that cannot name a file there."""
+    if directory is None or not isinstance(key, str) or not _KEY.fullmatch(key):
+        return None
+    return directory / f"{key}{suffix}"
 
 
 @dataclass(frozen=True)

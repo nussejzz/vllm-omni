@@ -9,6 +9,7 @@ from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from functools import cached_property
 from http import HTTPStatus
+from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
 
@@ -49,6 +50,9 @@ from vllm_omni.inputs.data import (
     absorb_attention_schedule_extra_args,
 )
 from vllm_omni.metrics import count_video_frames
+from vllm_omni.model_executor.models.minimax_h3.continuation_request import (
+    latent_cache_dir as resolve_latent_cache_dir,
+)
 from vllm_omni.model_extras import get_video_generation_defaults, should_preserve_reference_image_size
 from vllm_omni.model_extras.video_generation import VideoGenerationDefaults
 from vllm_omni.outputs.output_metadata import (
@@ -331,6 +335,11 @@ class OmniOpenAIServingVideo:
         """Return whether the configured diffusion model can continue a cached clip."""
         _, metadata = self._resolve_diffusion_metadata()
         return any(item.supports_latent_continuation for item in metadata)
+
+    @property
+    def latent_cache_dir(self) -> Path | None:
+        """Where the diffusion workers persist clip latents, resolved as the workers resolve it."""
+        return resolve_latent_cache_dir(_config_value(self._resolve_diffusion_od_config(), "additional_config"))
 
     @property
     def is_minimax_h3(self) -> bool:

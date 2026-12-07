@@ -93,6 +93,7 @@ from vllm_omni.model_executor.models.minimax_h3.conditioning import (
     MiniMaxH3TextConditioning,
 )
 from vllm_omni.model_executor.models.minimax_h3.continuation_request import (
+    latent_cache_dir,
     resolve_continuation_request,
     window_frame_index,
 )
@@ -683,6 +684,16 @@ def _check_replicated_across_dit_ranks(*tensors: torch.Tensor, what: str) -> Non
             f"{what} differs across {world_size} DiT ranks; device RNG streams must match "
             "(use identical GPU models in one SP group)"
         )
+
+
+def _held_on_every_dit_rank(clip: CachedClip | None, device: torch.device) -> CachedClip | None:
+    """``clip`` if every DiT rank holds it, else None on all of them: ranks read persisted clips on their own."""
+    group, _, world_size = _dit_rank_world()
+    if world_size == 1:
+        return clip
+    held = torch.tensor([int(clip is not None)], dtype=torch.int32, device=device)
+    dist.all_reduce(held, op=dist.ReduceOp.MIN, group=group)
+    return clip if int(held.item()) else None
 
 
 def _env_flag(name: str) -> bool:
@@ -1302,6 +1313,9 @@ class MiniMaxH3Pipeline(
                 "attention_sigma_schedule and latent_refine would be rejected. Remove the default ranges or the "
                 "latent_refine default."
             )
+        self._latent_clip_cache = LatentClipCache(
+            latent_cache_clips(additional_config), directory=latent_cache_dir(additional_config)
+        )
         self.device = get_local_device()
         self.load_text_encoder = od_config.model_loaded.get("text_encoder", True)
         self.load_vae_encoder = od_config.model_loaded.get("vae_encoder", True)
@@ -1727,7 +1741,6 @@ class MiniMaxH3Pipeline(
 
         self._quality_policy = MiniMaxH3QualityPolicy(od_config)
         self._cache_dit_runtime = RequestScopedCacheDiTRuntime(self)
-        self._latent_clip_cache = LatentClipCache(latent_cache_clips(od_config.additional_config))
 
         self.setup_diffusion_pipeline_profiler(
             enable_diffusion_pipeline_profiler=(od_config.enable_diffusion_pipeline_profiler)
@@ -4353,7 +4366,7 @@ class MiniMaxH3Pipeline(
         request = resolve_continuation_request(extra)
         if request is None:
             return conditioning, None
-        clip = self._latent_clip_cache.get(request.source)
+        clip = _held_on_every_dit_rank(self._latent_clip_cache.get(request.source), self.device)
         if clip is None:
             raise OmniClientError(
                 f"MiniMax H3 has no cached latents for continue_from={request.source!r}; "
@@ -4388,7 +4401,7 @@ class MiniMaxH3Pipeline(
             return None
         if latent_continuation is None:
             raise OmniClientError("MiniMax H3 h3_seam.tail_from requires continue_from")
-        clip = self._latent_clip_cache.get(seam.tail_from)
+        clip = _held_on_every_dit_rank(self._latent_clip_cache.get(seam.tail_from), self.device)
         if clip is None:
             raise OmniClientError(
                 f"MiniMax H3 has no cached latents for h3_seam.tail_from={seam.tail_from!r}; "

@@ -2,12 +2,16 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """Cross-request continuation: a hidden latent prefix that every other request feature ignores."""
 
+import errno
+import re
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 import torch
 from PIL import Image
 
+from vllm_omni.diffusion.models.minimax_h3 import latent_cache as latent_cache_module
 from vllm_omni.diffusion.models.minimax_h3.continuation import (
     ContinuationWindow,
     _audio_t,
@@ -30,6 +34,8 @@ from vllm_omni.errors import OmniClientError
 from vllm_omni.model_executor.models.minimax_h3.continuation_request import (
     ContinuationRequest,
     continuation_output_frames,
+    latent_cache_dir,
+    persisted_clip_path,
     resolve_continuation_request,
     window_frame_index,
 )
@@ -77,6 +83,148 @@ def test_cache_size_comes_from_additional_config():
     for value in (-1, "8", True, 2.5):
         with pytest.raises(ValueError, match="latent_cache_clips"):
             latent_cache_clips({"latent_cache_clips": value})
+
+
+def _random_clip(num_frames: int, start: int, seed: int) -> CachedClip:
+    generator = torch.Generator().manual_seed(seed)
+    return CachedClip(
+        video=torch.randn(1, 24, _video_t(num_frames), LATENT_H, LATENT_W, generator=generator),
+        audio=torch.randn(2, 32, _audio_t(start + num_frames) - _audio_t(start), generator=generator),
+        start_frame=start,
+        num_frames=num_frames,
+    )
+
+
+def _same(a: CachedClip, b: CachedClip) -> bool:
+    return (
+        torch.equal(a.video, b.video)
+        and torch.equal(a.audio, b.audio)
+        and (a.start_frame, a.num_frames) == (b.start_frame, b.num_frames)
+    )
+
+
+def test_persisted_clip_round_trips(tmp_path):
+    clip = _random_clip(277, 255, 1)
+    LatentClipCache(16, directory=tmp_path).put("video_gen_a1", clip)
+    assert [path.name for path in tmp_path.iterdir()] == ["video_gen_a1.pt"]
+    loaded = LatentClipCache(16, directory=tmp_path).get("video_gen_a1")
+    assert _same(loaded, clip) and loaded.video.dtype == loaded.audio.dtype == torch.float32
+
+
+def test_evicted_clip_reloads_from_disk(tmp_path):
+    cache = LatentClipCache(1, directory=tmp_path)
+    a, b = _random_clip(22, 0, 2), _random_clip(22, 0, 3)
+    cache.put("a", a)
+    cache.put("b", b)
+    assert len(cache) == 1 and _same(cache.get("a"), a) and len(cache) == 1 and _same(cache.get("b"), b)
+
+
+def test_only_rank0_writes(tmp_path, monkeypatch):
+    clip = _random_clip(22, 0, 4)
+    LatentClipCache(4, directory=tmp_path / "rank0").put("a", clip)
+    monkeypatch.setattr(latent_cache_module.dist, "is_available", lambda: True)
+    monkeypatch.setattr(latent_cache_module.dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(latent_cache_module.dist, "get_rank", lambda: 1)
+    cache = LatentClipCache(4, directory=tmp_path / "rank1")
+    cache.put("a", clip)
+    assert list((tmp_path / "rank1").iterdir()) == [] and cache.get("a") is clip
+    assert _same(LatentClipCache(4, directory=tmp_path / "rank0").get("a"), clip)
+
+
+@pytest.mark.parametrize("key", ["../x", "", "a/b", ".a", "a" * 129, 7])
+def test_bad_keys_are_misses(tmp_path, key):
+    directory = tmp_path / "latents"
+    assert persisted_clip_path(directory, key) is None
+    LatentClipCache(4, directory=directory).put(key, _random_clip(22, 0, 5))
+    assert list(directory.iterdir()) == [] and sorted(path.name for path in tmp_path.iterdir()) == ["latents"]
+    assert LatentClipCache(4, directory=directory).get(key) is None
+
+
+def test_capacity_zero_never_writes(tmp_path):
+    cache = LatentClipCache(0, directory=tmp_path)
+    cache.put("a", _random_clip(22, 0, 6))
+    assert list(tmp_path.iterdir()) == [] and cache.get("a") is None
+
+
+def test_unreadable_or_inconsistent_persisted_clips_are_misses(tmp_path):
+    clip = _random_clip(277, 255, 7)
+    state = {"format": 1, "video": clip.video, "audio": clip.audio, "start_frame": 255, "num_frames": 277}
+    bad = {
+        "v2": {"format": 2},
+        "flat": {"video": clip.audio},
+        "channels": {"video": clip.video[:, :16]},
+        "frames": {"num_frames": 226},
+        "audio": {"audio": clip.audio[..., :-1]},
+        "stereo": {"audio": clip.audio[:1]},
+        "negative": {"start_frame": -1},
+        "flag": {"start_frame": True},
+        "bf16": {"video": clip.video.bfloat16()},
+    }
+    for key, fields in bad.items():
+        torch.save({**state, **fields}, tmp_path / f"{key}.pt")
+    torch.save(state, tmp_path / "good.pt")
+    (tmp_path / "garbage.pt").write_bytes(b"not a checkpoint")
+    (tmp_path / "folder.pt").mkdir()
+    cache = LatentClipCache(16, directory=tmp_path)
+    keys = [*bad, "garbage", "folder", "absent"]
+    assert [cache.get(key) for key in keys] == [None] * len(keys) and len(cache) == 0
+    assert _same(cache.get("good"), clip)
+
+
+def test_disk_errors_are_misses(tmp_path, monkeypatch):
+    LatentClipCache(4, directory=tmp_path).put("a", _random_clip(22, 0, 9))
+    cache, is_file = LatentClipCache(4, directory=tmp_path), Path.is_file
+
+    def failing_is_file(path):
+        if path.parent == tmp_path:
+            raise OSError(errno.EIO, "Input/output error")
+        return is_file(path)
+
+    monkeypatch.setattr(Path, "is_file", failing_is_file)
+    assert cache.get("a") is None and len(cache) == 0
+
+
+def test_latent_cache_dir_config(tmp_path, monkeypatch):
+    monkeypatch.delenv("H3_LATENT_CACHE_DIR", raising=False)
+    assert latent_cache_dir(None) is None and latent_cache_dir({}) is None
+    assert latent_cache_dir({"latent_cache_dir": str(tmp_path)}) == tmp_path
+    monkeypatch.setenv("H3_LATENT_CACHE_DIR", str(tmp_path / "env"))
+    assert latent_cache_dir({}) == tmp_path / "env"
+    assert latent_cache_dir({"latent_cache_dir": str(tmp_path)}) == tmp_path
+    for value in ("relative/latents", 5):
+        with pytest.raises(ValueError, match="latent_cache_dir must be an absolute path"):
+            latent_cache_dir({"latent_cache_dir": value})
+    monkeypatch.setenv("H3_LATENT_CACHE_DIR", "relative/latents")
+    with pytest.raises(ValueError, match="latent_cache_dir must be an absolute path"):
+        latent_cache_dir(None)
+
+
+def test_pipeline_builds_its_latent_cache_from_additional_config(tmp_path, monkeypatch):
+    from vllm_omni.diffusion.models.minimax_h3 import pipeline_minimax_h3 as pipeline_module
+
+    class BuiltError(Exception):
+        pass
+
+    def stop():
+        raise BuiltError
+
+    def build(additional_config):
+        pipeline = object.__new__(pipeline_module.MiniMaxH3Pipeline)
+        od_config = SimpleNamespace(
+            parallel_config=SimpleNamespace(cfg_parallel_size=1), additional_config=additional_config
+        )
+        with pytest.raises(BuiltError):
+            pipeline_module.MiniMaxH3Pipeline.__init__(pipeline, od_config=od_config)
+        return pipeline._latent_clip_cache
+
+    monkeypatch.delenv("H3_LATENT_CACHE_DIR", raising=False)
+    monkeypatch.setattr(pipeline_module, "get_local_device", stop)
+    cache = build({"latent_cache_clips": 3, "latent_cache_dir": str(tmp_path / "latents")})
+    assert (cache.capacity, cache.directory, (tmp_path / "latents").is_dir()) == (3, tmp_path / "latents", True)
+    cache = build(None)
+    assert (cache.capacity, cache.directory) == (16, None)
+    with pytest.raises(ValueError, match="latent_cache_dir must be an absolute path"):
+        build({"latent_cache_dir": "relative/latents"})
 
 
 def test_request_contract():
@@ -546,6 +694,50 @@ def test_unsized_t2va_continuation_keeps_a_portrait_source_canvas():
     with pytest.raises(OmniClientError, match="timeline guides with continue_from"):
         _run(pipeline, guided, {"continue_from": "portrait"})
     assert len(calls) == 1
+
+
+def test_continue_from_survives_a_restart_through_the_latent_directory(tmp_path):
+    pipeline, _, _ = _pipeline()
+    pipeline._latent_clip_cache = LatentClipCache(8, directory=tmp_path)
+    _run(pipeline, _conditioning("t2va", 124), {"latent_cache_key": "a"})
+    source = pipeline._latent_clip_cache.get("a")
+
+    restarted, calls, _ = _pipeline()
+    restarted._latent_clip_cache = LatentClipCache(8, directory=tmp_path)
+    _run(restarted, _conditioning("ref2va", 141), {"latent_cache_key": "b", "continue_from": "a"})
+    torch.testing.assert_close(
+        calls[0]["visual_condition"], minimax_h3_patchify_video_latent(source.video[:, :, -7:], patch_size=(1, 2, 2))
+    )
+    assert sorted(path.name for path in tmp_path.iterdir()) == ["a.pt", "b.pt"]
+    assert (LatentClipCache(8, directory=tmp_path).get("b").start_frame, len(restarted._latent_clip_cache)) == (102, 2)
+
+
+@pytest.mark.parametrize("missing", ["continue_from", "h3_seam.tail_from"])
+def test_a_clip_any_dit_rank_misses_is_missing_on_every_rank(monkeypatch, missing):
+    from vllm_omni.diffusion.models.minimax_h3 import pipeline_minimax_h3 as pipeline_module
+
+    from .test_pika_h3 import _spec
+
+    pipeline, calls, _ = _pipeline()
+    pipeline._pika_spec = _spec("fl2va")
+    seam = {"pin": "video", "clock": "window"}
+    _run(pipeline, _conditioning("t2va", 277), {"latent_cache_key": "h0"})
+    _run(pipeline, _conditioning("t2va", 277), {"latent_cache_key": "h1", "continue_from": "h0", "h3_seam": seam})
+    _run(pipeline, _conditioning("t2va", 226), {"latent_cache_key": "h2", "continue_from": "h1", "h3_seam": seam})
+    held = []
+
+    def all_reduce(tensor, op, group):
+        assert op == pipeline_module.dist.ReduceOp.MIN and group == "dit"
+        held.append(int(tensor.item()))
+        if len(held) == (1 if missing == "continue_from" else 2):
+            tensor.zero_()
+
+    monkeypatch.setattr(pipeline_module, "_dit_rank_world", lambda: ("dit", 0, 2))
+    monkeypatch.setattr(pipeline_module.dist, "all_reduce", all_reduce)
+    extra = {"latent_cache_key": "h1b", "continue_from": "h0", "h3_seam": {**seam, "tail_from": "h2"}}
+    with pytest.raises(OmniClientError, match=re.escape(f"no cached latents for {missing}=")):
+        _run(pipeline, _conditioning("t2va", 277), extra)
+    assert held == [1] * (1 if missing == "continue_from" else 2) and len(calls) == 3
 
 
 def test_unknown_source_is_a_client_error():

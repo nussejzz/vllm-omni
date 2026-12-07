@@ -4055,6 +4055,125 @@ def test_latent_continuation_rejects_invalid_sources(
     assert engine.captured_prompt is None
 
 
+@pytest.mark.parametrize("endpoint", ["/v1/videos", "/v1/videos/sync"])
+@pytest.mark.parametrize(
+    "model_class_name,tail_from,detail",
+    [
+        ("MiniMaxH3Pipeline", "video_gen_missing", "h3_seam.tail_from video 'video_gen_missing' is unknown"),
+        ("MiniMaxH3Pipeline", 7, "h3_seam.tail_from must be a video id"),
+        ("WanPipeline", "video_gen_missing", "h3_seam.tail_from is not supported by this model"),
+    ],
+)
+def test_latent_tail_rejects_invalid_sources(
+    endpoint, model_class_name, tail_from, detail, test_client, mocker: MockerFixture, monkeypatch, tmp_path
+):
+    _mock_encode_video_bytes(mocker)
+    monkeypatch.setenv("H3_LATENT_CACHE_DIR", str(tmp_path))
+    engine = test_client.app.state.openai_serving_video._engine_client
+    engine.model_class_name = model_class_name
+    response = test_client.post(
+        endpoint,
+        data={"prompt": "Regenerate.", "extra_params": json.dumps({"h3_seam": {"tail_from": tail_from}})},
+    )
+    assert response.status_code == 400
+    assert detail in response.text
+    assert engine.captured_prompt is None
+
+
+@pytest.mark.parametrize("endpoint", ["/v1/videos", "/v1/videos/sync"])
+def test_latent_sources_completed_by_an_earlier_server_are_accepted(
+    endpoint, test_client, mocker: MockerFixture, monkeypatch, tmp_path
+):
+    _mock_encode_video_bytes(mocker)
+    engine = test_client.app.state.openai_serving_video._engine_client
+    engine.model_class_name = "MiniMaxH3Pipeline"
+    extra = {"continue_from": "video_gen_prev", "h3_seam": {"tail_from": "video_gen_next"}}
+    data = {"prompt": "Regenerate the hop.", "extra_params": json.dumps(extra)}
+    for name in ("video_gen_prev.pt", "video_gen_prev.done", "video_gen_next.pt"):
+        (tmp_path / name).write_bytes(b"latents")
+    monkeypatch.setenv("H3_LATENT_CACHE_DIR", str(tmp_path / "elsewhere"))
+    response = test_client.post(endpoint, data=data)
+    assert response.status_code == 400 and "continue_from video 'video_gen_prev' is unknown" in response.text
+    monkeypatch.setenv("H3_LATENT_CACHE_DIR", str(tmp_path))
+    response = test_client.post(endpoint, data=data)
+    assert response.status_code == 400 and "h3_seam.tail_from video 'video_gen_next' is unknown" in response.text
+    assert engine.captured_prompt is None
+    (tmp_path / "video_gen_next.done").write_bytes(b"")
+    response = test_client.post(endpoint, data=data)
+    assert response.status_code == 200
+    if endpoint == "/v1/videos":
+        assert response.json()["remixed_from_video_id"] == "video_gen_prev"
+        _wait_for_status(test_client, response.json()["id"], VideoGenerationStatus.COMPLETED.value)
+    extra_args = engine.captured_sampling_params_list[0].extra_args
+    assert extra_args["continue_from"] == "video_gen_prev" and extra_args["h3_seam"] == {"tail_from": "video_gen_next"}
+
+
+def test_latent_sources_need_a_completed_job_of_the_video_api(
+    test_client, mocker: MockerFixture, monkeypatch, tmp_path
+):
+    _mock_encode_video_bytes(mocker)
+    engine = test_client.app.state.openai_serving_video._engine_client
+    engine.model_class_name = "MiniMaxH3Pipeline"
+    latents = tmp_path / "latents"
+    latents.mkdir()
+    monkeypatch.setenv("H3_LATENT_CACHE_DIR", str(latents))
+    jobs = []
+    for _ in range(3):
+        job = test_client.post("/v1/videos", data={"prompt": "A lighthouse at dusk."}).json()["id"]
+        _wait_for_status(test_client, job, VideoGenerationStatus.COMPLETED.value)
+        (latents / f"{job}.pt").write_bytes(b"latents")
+        jobs.append(job)
+    deleted, restarted, kept = jobs
+    assert sorted(path.name for path in latents.iterdir()) == sorted(
+        f"{job}{s}" for job in jobs for s in (".pt", ".done")
+    )
+    assert test_client.delete(f"/v1/videos/{deleted}").status_code == 200
+    assert not (latents / f"{deleted}.pt").exists() and not (latents / f"{deleted}.done").exists()
+    asyncio.run(api_server.VIDEO_STORE.pop(restarted))
+    sync = test_client.post("/v1/videos/sync", data={"prompt": "A lighthouse at dusk."})
+    (latents / f"{sync.headers['X-Request-Id']}.pt").write_bytes(b"latents")
+
+    def post(**extra):
+        return test_client.post("/v1/videos", data={"prompt": "Continue.", "extra_params": json.dumps(extra)})
+
+    for source in (deleted, sync.headers["X-Request-Id"]):
+        response = post(continue_from=source)
+        assert response.status_code == 400 and f"continue_from video {source!r} is unknown" in response.text
+        response = post(h3_seam={"tail_from": source})
+        assert response.status_code == 400 and f"h3_seam.tail_from video {source!r} is unknown" in response.text
+    for extra in ({"continue_from": restarted}, {"h3_seam": {"tail_from": kept}}):
+        response = post(**extra)
+        assert response.status_code == 200
+        _wait_for_status(test_client, response.json()["id"], VideoGenerationStatus.COMPLETED.value)
+        extra_args = engine.captured_sampling_params_list[0].extra_args
+        assert {key: extra_args.get(key) for key in ("continue_from", "h3_seam")} == {
+            "continue_from": extra.get("continue_from"),
+            "h3_seam": extra.get("h3_seam"),
+        }
+
+
+def test_latent_directory_follows_the_diffusion_config(test_client, mocker: MockerFixture, monkeypatch, tmp_path):
+    _mock_encode_video_bytes(mocker)
+    engine = test_client.app.state.openai_serving_video._engine_client
+    latents = tmp_path / "latents"
+    latents.mkdir()
+    additional_config = {"latent_cache_dir": str(latents)}
+    engine.get_diffusion_od_config = lambda: SimpleNamespace(  # type: ignore[method-assign]
+        model_class_name="MiniMaxH3Pipeline", additional_config=additional_config
+    )
+    monkeypatch.setenv("H3_LATENT_CACHE_DIR", str(tmp_path / "elsewhere"))
+    for suffix in (".pt", ".done"):
+        (latents / f"video_gen_prev{suffix}").write_bytes(b"")
+    data = {"prompt": "Continue.", "extra_params": json.dumps({"continue_from": "video_gen_prev"})}
+    response = test_client.post("/v1/videos", data=data)
+    assert response.status_code == 200
+    _wait_for_status(test_client, response.json()["id"], VideoGenerationStatus.COMPLETED.value)
+    assert (latents / f"{response.json()['id']}.done").is_file()
+    additional_config["latent_cache_dir"] = "relative/latents"
+    with pytest.raises(ValueError, match="latent_cache_dir must be an absolute path"):
+        test_client.post("/v1/videos", data=data)
+
+
 @pytest.mark.parametrize(
     ("endpoint", "mode"),
     [

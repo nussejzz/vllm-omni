@@ -12,29 +12,42 @@ driving audio, long-video windows -- addresses the returned frames only; the
 encoder maps it past the hidden overlap and the decoder trims the overlap.
 
 Every DiT rank runs the same forward on identical inputs, so each rank stores
-an identical copy and nothing is broadcast. The cache is per worker process:
-it does not survive a restart and is not shared between data-parallel replicas.
+an identical copy and nothing is broadcast. The cache is per worker process and
+is not shared between data-parallel replicas. With a ``latent_cache_dir``, rank
+0 also writes each clip to ``<dir>/<key>.pt`` and every rank reloads a clip it
+no longer holds from there, so evicted clips and restarts keep their latents.
+An unreadable or inconsistent file is a miss, and the pipeline treats a clip
+that any rank misses as missing on every rank.
 """
 
 from __future__ import annotations
 
+import os
 import threading
 from collections import OrderedDict
 from collections.abc import Mapping
 from dataclasses import dataclass
+from pathlib import Path
 
 import torch
+import torch.distributed as dist
+from vllm.logger import init_logger
 
 from vllm_omni.errors import OmniClientError
-from vllm_omni.model_executor.models.minimax_h3.continuation_request import ContinuationRequest
+from vllm_omni.model_executor.models.minimax_h3.continuation_request import ContinuationRequest, persisted_clip_path
 from vllm_omni.model_executor.models.minimax_h3.long_video import MINIMAX_H3_MAX_CONTINUATION_SECONDS
 
 from .continuation import LatentPrefix, LatentSuffix, _audio_t, _video_t
+
+logger = init_logger(__name__)
 
 LATENT_CACHE_KEY = "latent_cache_key"
 # ``--additional-config`` key for the cache size in clips; 0 disables it.
 LATENT_CACHE_CLIPS_CONFIG = "latent_cache_clips"
 DEFAULT_LATENT_CACHE_CLIPS = 16
+_FORMAT = 1
+_VIDEO_CHANNELS = 24
+_AUDIO_CHANNELS = 32
 _FPS = 24
 _MAX_TIMELINE_FRAMES = int(MINIMAX_H3_MAX_CONTINUATION_SECONDS * _FPS)
 
@@ -61,13 +74,32 @@ def latent_cache_clips(additional_config: Mapping[str, object] | None) -> int:
     return value
 
 
-class LatentClipCache:
-    """Thread-safe LRU of :class:`CachedClip` keyed by video job id."""
+def _consistent(clip: CachedClip) -> bool:
+    """Whether ``clip`` is an fp32 H3 clip whose latent lengths match its frame span."""
+    start, frames = clip.start_frame, clip.num_frames
+    if any(isinstance(value, bool) or not isinstance(value, int) for value in (start, frames)) or start < 0:
+        return False
+    video, audio = clip.video, clip.audio
+    return (
+        isinstance(video, torch.Tensor)
+        and isinstance(audio, torch.Tensor)
+        and video.dtype == audio.dtype == torch.float32
+        and video.dim() == 5
+        and tuple(video.shape[:3]) == (1, _VIDEO_CHANNELS, _video_t(frames))
+        and tuple(audio.shape) == (2, _AUDIO_CHANNELS, _audio_t(start + frames) - _audio_t(start))
+    )
 
-    def __init__(self, capacity: int = DEFAULT_LATENT_CACHE_CLIPS) -> None:
+
+class LatentClipCache:
+    """Thread-safe LRU of :class:`CachedClip` keyed by video job id, optionally backed by a directory."""
+
+    def __init__(self, capacity: int = DEFAULT_LATENT_CACHE_CLIPS, directory: Path | None = None) -> None:
         if capacity < 0:
             raise ValueError(f"{LATENT_CACHE_CLIPS_CONFIG} must be non-negative")
         self.capacity = capacity
+        self.directory = directory
+        if directory is not None:
+            directory.mkdir(parents=True, exist_ok=True)
         self._clips: OrderedDict[str, CachedClip] = OrderedDict()
         self._lock = threading.Lock()
 
@@ -78,18 +110,65 @@ class LatentClipCache:
     def put(self, key: str, clip: CachedClip) -> None:
         if self.capacity == 0:
             return
-        with self._lock:
-            self._clips[key] = clip
-            self._clips.move_to_end(key)
-            while len(self._clips) > self.capacity:
-                self._clips.popitem(last=False)
+        self._remember(key, clip)
+        path = persisted_clip_path(self.directory, key)
+        if path is not None and (not dist.is_available() or not dist.is_initialized() or dist.get_rank() == 0):
+            self._write(path, key, clip)
 
     def get(self, key: str) -> CachedClip | None:
         with self._lock:
             clip = self._clips.get(key)
             if clip is not None:
                 self._clips.move_to_end(key)
+                return clip
+        path = persisted_clip_path(self.directory, key)
+        if self.capacity == 0 or path is None:
+            return None
+        clip = self._read(path)
+        if clip is not None:
+            self._remember(key, clip)
+        return clip
+
+    def _remember(self, key: str, clip: CachedClip) -> None:
+        with self._lock:
+            self._clips[key] = clip
+            self._clips.move_to_end(key)
+            while len(self._clips) > self.capacity:
+                self._clips.popitem(last=False)
+
+    @staticmethod
+    def _write(path: Path, key: str, clip: CachedClip) -> None:
+        tmp = path.with_name(f".{key}.{os.getpid()}.tmp")
+        state = {
+            "format": _FORMAT,
+            "video": clip.video,
+            "audio": clip.audio,
+            "start_frame": clip.start_frame,
+            "num_frames": clip.num_frames,
+        }
+        try:
+            torch.save(state, tmp)
+            os.replace(tmp, path)
+        except Exception as exc:
+            tmp.unlink(missing_ok=True)
+            logger.warning("MiniMax H3 could not persist latents of %r to %s: %s", key, path, exc)
+
+    @staticmethod
+    def _read(path: Path) -> CachedClip | None:
+        try:
+            if not path.is_file():
+                return None
+            state = torch.load(path, map_location="cpu", weights_only=True)
+            clip = CachedClip(state["video"], state["audio"], state["start_frame"], state["num_frames"])
+            if state["format"] != _FORMAT or not _consistent(clip):
+                raise ValueError(
+                    f"format {state['format']!r}, frames {clip.start_frame}+{clip.num_frames}, video "
+                    f"{clip.video.dtype} {tuple(clip.video.shape)}, audio {clip.audio.dtype} {tuple(clip.audio.shape)}"
+                )
             return clip
+        except Exception as exc:
+            logger.warning("MiniMax H3 ignores persisted latents %s: %s", path, exc)
+            return None
 
     def clear(self) -> None:
         with self._lock:

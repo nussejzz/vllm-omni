@@ -78,8 +78,11 @@ from vllm_omni.entrypoints.openai.video_api_utils import (
     validate_control_media_file,
 )
 from vllm_omni.errors import OmniClientError
+from vllm_omni.model_executor.models.minimax_h3.continuation_request import persisted_clip_path
 
 logger = init_logger(__name__)
+
+_LATENT_SOURCE_COMPLETED = ".done"
 
 
 MINIMAX_H3_MAX_REFERENCE_IMAGE_BYTES = 30 * 1024 * 1024
@@ -468,6 +471,7 @@ async def _run_video_generation_job(
         if save_context.expires_at is not None:
             updated_fields["expires_at"] = save_context.expires_at
 
+        _mark_latent_source(handler, video_id)
         await VIDEO_STORE.update_fields(video_id, updated_fields)
     except (EngineGenerateError, EngineDeadError) as exc:
         logger.exception("Video generation failed (engine error) for id=%s", video_id)
@@ -643,13 +647,71 @@ async def validate_latent_continuation_source(
             status_code=HTTPStatus.BAD_REQUEST.value,
             detail="continue_from must be a video id returned by POST /v1/videos.",
         )
-    job = await VIDEO_STORE.get(source)
-    if job is None or job.status != VideoGenerationStatus.COMPLETED:
+    if not await _latent_source_available(handler, source):
         raise HTTPException(
             status_code=HTTPStatus.BAD_REQUEST.value,
             detail=f"continue_from video {source!r} is unknown or has not completed.",
         )
     return source
+
+
+async def validate_latent_tail_source(
+    handler: OmniOpenAIServingVideo,
+    request: VideoGenerationRequest,
+) -> None:
+    """Reject ``extra_params["h3_seam"]["tail_from"]`` unless it names a completed job of this server."""
+    seam = (request.extra_params or {}).get("h3_seam")
+    source = seam.get("tail_from") if isinstance(seam, Mapping) else None
+    if source is None:
+        return
+    if not handler.supports_latent_continuation:
+        raise HTTPException(
+            status_code=HTTPStatus.BAD_REQUEST.value,
+            detail="h3_seam.tail_from is not supported by this model.",
+        )
+    if not isinstance(source, str) or not source:
+        raise HTTPException(
+            status_code=HTTPStatus.BAD_REQUEST.value,
+            detail="h3_seam.tail_from must be a video id returned by POST /v1/videos.",
+        )
+    if not await _latent_source_available(handler, source):
+        raise HTTPException(
+            status_code=HTTPStatus.BAD_REQUEST.value,
+            detail=f"h3_seam.tail_from video {source!r} is unknown or has not completed.",
+        )
+
+
+async def _latent_source_available(handler: OmniOpenAIServingVideo, source: str) -> bool:
+    """A completed job of this process, or one a previous process completed with its latents persisted."""
+    job = await VIDEO_STORE.get(source)
+    if job is not None:
+        return job.status == VideoGenerationStatus.COMPLETED
+    directory = handler.latent_cache_dir
+    paths = [persisted_clip_path(directory, source, suffix) for suffix in (".pt", _LATENT_SOURCE_COMPLETED)]
+    return all(path is not None and path.is_file() for path in paths)
+
+
+def _mark_latent_source(handler: OmniOpenAIServingVideo, video_id: str) -> None:
+    """Mark a completed job so its persisted latents stay a source after a restart."""
+    try:
+        directory = handler.latent_cache_dir if handler.supports_latent_continuation else None
+        path = persisted_clip_path(directory, video_id, _LATENT_SOURCE_COMPLETED)
+        if path is not None:
+            path.touch()
+    except (OSError, ValueError) as exc:
+        logger.warning("Could not mark the latents of video %s as a continuation source: %s", video_id, exc)
+
+
+def _forget_latent_source(handler: OmniOpenAIServingVideo, video_id: str) -> None:
+    """Remove a deleted job's mark and persisted latents."""
+    try:
+        directory = handler.latent_cache_dir if handler.supports_latent_continuation else None
+        for suffix in (_LATENT_SOURCE_COMPLETED, ".pt"):
+            path = persisted_clip_path(directory, video_id, suffix)
+            if path is not None:
+                path.unlink(missing_ok=True)
+    except (OSError, ValueError) as exc:
+        logger.warning("Could not remove the persisted latents of video %s: %s", video_id, exc)
 
 
 def _validate_latent_edit_inputs(
