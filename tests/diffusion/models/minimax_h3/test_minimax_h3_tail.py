@@ -316,6 +316,115 @@ def test_tail_guide_positions_match_the_target_rows():
     torch.testing.assert_close(guide_audio[1], target_audio[:, 425:], rtol=0, atol=1e-9)
 
 
+def test_tail_guide_positions_with_refs_and_offset():
+    shape = {"latent_t": 7, "latent_h": LATENT_H, "latent_w": LATENT_W}
+    head = {"kind": "video_audio", "frame_index": 0, "ref_audio_t": 37, **shape}
+    refs = [
+        {"kind": "image", "latent_h": LATENT_H, "latent_w": LATENT_W},
+        {"kind": "audio", "ref_audio_t": 40},
+        {"kind": "video_audio", "ref_audio_t": 37, **shape},
+    ]
+    packed = minimax_h3_packed_sequence_ref2va_blocks(
+        text_len=5,
+        latent_t=82,
+        latent_h=LATENT_H,
+        latent_w=LATENT_W,
+        audio_t=462,
+        ref_blocks=refs,
+        guide_blocks=[head, {**head, "frame_index": 255}],
+        temporal_offset=425.0,
+    )
+    positions = packed["img_position_ids"]
+    video = positions[packed["img_pos"]]
+    conditions = video[~packed["update_mask"]]
+    assert conditions.shape[0] == (7 + 7 + 1 + 7) * _FRAME_ROWS
+    guides = conditions[: 14 * _FRAME_ROWS].reshape(2, 7, _FRAME_ROWS, 3)
+    target = video[packed["update_mask"]].reshape(82, _FRAME_ROWS, 3)
+    for guide, latents in ((guides[0], target[:7]), (guides[1], target[75:])):
+        torch.testing.assert_close(guide[..., 0], latents[..., 0], rtol=0, atol=1e-9)
+        assert torch.equal(guide[..., 1:], latents[..., 1:])
+    audio = positions[packed["audio_pos"]]
+    conditions_audio = audio[~packed["audio_update_mask"]]
+    assert conditions_audio.shape[0] == 2 * (37 + 37 + 40 + 37)
+    guide_audio = conditions_audio[: 4 * 37].reshape(2, 2, 37, 3)
+    target_audio = audio[packed["audio_update_mask"]].reshape(2, 462, 3)
+    torch.testing.assert_close(guide_audio[0], target_audio[:, :37], rtol=0, atol=1e-9)
+    torch.testing.assert_close(guide_audio[1], target_audio[:, 425:], rtol=0, atol=1e-9)
+    assert float(target_audio[0, 0, 0]) >= 5 + 1 + 40 + 37 + 425.0
+
+
+_REF_AUDIO_T = 40
+
+
+def _ref_conditioning(frames):
+    generator = torch.Generator().manual_seed(frames)
+    shape = (7, LATENT_H, LATENT_W)
+    return _conditioning(
+        "ref2va",
+        frames,
+        ref_blocks=(
+            {"kind": "image", "latent_h": LATENT_H, "latent_w": LATENT_W},
+            {"kind": "audio", "ref_audio_t": _REF_AUDIO_T},
+            {"kind": "video_audio", "ref_audio_t": 37, "latent_t": 7, "latent_h": LATENT_H, "latent_w": LATENT_W},
+        ),
+        visual_condition=torch.randn(8 * _FRAME_ROWS, 96, generator=generator),
+        visual_condition_shapes=((1, LATENT_H, LATENT_W), shape),
+        audio_condition=torch.randn(2 * (_REF_AUDIO_T + 37), 32, generator=generator),
+        audio_condition_lengths=(_REF_AUDIO_T, 37),
+    )
+
+
+@pytest.mark.parametrize("head_pin", ["video", "all"])
+@pytest.mark.parametrize("frames,new", [(277, 255), (124, 102)])
+def test_forward_ref2va_regen_with_refs(head_pin, frames, new):
+    pipeline, calls, _ = _pipeline()
+    pipeline._pika_spec = _spec("ref2va")
+    conditioning = _ref_conditioning(frames)
+
+    def hop(key, parent, **tail):
+        extra = {"latent_cache_key": key, "continue_from": parent, "h3_seam": {"pin": head_pin, **tail}}
+        return _run(pipeline, conditioning, extra)
+
+    _run(pipeline, conditioning, {"latent_cache_key": "h0"})
+    hop("h1", "h0")
+    hop("h2", "h1")
+    hop("h1b", "h0", tail_from="h2")
+    cache = pipeline._latent_clip_cache
+    h0, h2, h1b = (cache.get(key) for key in ("h0", "h2", "h1b"))
+    call = calls[3]
+    head_audio_t = 36 if head_pin == "all" else 37
+    shape = (7, LATENT_H, LATENT_W)
+    assert [(block["frame_index"], block["ref_audio_t"]) for block in call["guide_blocks"]] == [
+        (0, head_audio_t),
+        (new, 37),
+    ]
+    assert call["visual_condition_shapes"] == [shape, shape, (1, LATENT_H, LATENT_W), shape]
+    assert call["audio_condition_lengths"] == [head_audio_t, 37, _REF_AUDIO_T, 37]
+    assert call["ref_blocks"] == list(conditioning.ref_blocks)
+    assert torch.equal(call["visual_condition"][7 * _FRAME_ROWS : 14 * _FRAME_ROWS], _patchify(h2.video[:, :, :7]))
+    assert torch.equal(call["visual_condition"][14 * _FRAME_ROWS :], conditioning.visual_condition)
+    split = 2 * head_audio_t
+    assert torch.equal(call["audio_condition"][split : split + 74], minimax_h3_pack_audio_latent(h2.audio[..., :37]))
+    assert torch.equal(call["audio_condition"][split + 74 :], conditioning.audio_condition)
+    assert call["pins"][0][2] == 14 and (call["pins"][1] is None) == (head_pin == "video")
+    assert (h1b.start_frame, h1b.num_frames, h2.start_frame) == (new, frames, 2 * new)
+    assert torch.equal(h1b.video[:, :, -7:], h2.video[:, :, :7]) and torch.equal(
+        h1b.audio[..., -37:], h2.audio[..., :37]
+    )
+    assert torch.equal(h1b.video[:, :, :7], h0.video[:, :, -7:])
+
+    hop("h2b", "h1b")
+    for key in ("visual_condition", "audio_condition"):
+        assert torch.equal(calls[4][key], calls[2][key])
+    (rows, values, groups), audio_pin = calls[4]["pins"]
+    (old_rows, old_values, old_groups), old_audio_pin = calls[2]["pins"]
+    assert torch.equal(rows, old_rows) and torch.equal(values, old_values) and groups == old_groups == 7
+    if head_pin == "video":
+        assert audio_pin is None and old_audio_pin is None
+    else:
+        assert all(torch.equal(a, b) for a, b in zip(audio_pin[:2], old_audio_pin[:2], strict=True))
+
+
 def _renoise_windows(seam, prefix, audio_t, suffix=None):
     spec = _spec()
     model = _MaskedModel()
@@ -390,6 +499,23 @@ def test_renoise_holds_head_and_tail_pins():
         rtol=0,
         atol=1e-3,
     )
+
+
+def test_tail_with_trimmed_pin_all_prefix():
+    seam = SeamOptions(pin="all", clock="window", tail_from="next")
+    prefix, suffix, call, _ = _tail_call(seam)
+    assert [block["ref_audio_t"] for block in call["guide_blocks"]] == [36, 37]
+    assert call["audio_condition_lengths"] == [36, 37] and call["audio_condition"].shape == (146, 32)
+    assert torch.equal(call["audio_condition"][:72], minimax_h3_pack_audio_latent(prefix.audio[..., :36]))
+    assert torch.equal(call["audio_condition"][72:], minimax_h3_pack_audio_latent(suffix.audio))
+
+    plan, suffix = _hop_102()
+    (video, audio), (sampled,), calls = _renoise_windows(seam, plan.prefix, plan.audio_t, suffix)
+    assert len(calls) == 6 and audio.shape[-1] == plan.audio_t == 207
+    assert torch.equal(sampled[1][..., :36], plan.prefix.audio[..., :36])
+    assert torch.equal(audio[..., :36], plan.prefix.audio[..., :36]) and torch.equal(audio[..., -37:], suffix.audio)
+    assert torch.equal(video[:, :, :7], plan.prefix.video) and torch.equal(video[:, :, -7:], suffix.video)
+    assert int((~calls[0]["update_mask"]).sum()) == (7 + 7 + 1) * _FRAME_ROWS
 
 
 def _arange_diffuse(outputs):
