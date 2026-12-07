@@ -18,6 +18,7 @@ from vllm_omni.diffusion.models.minimax_h3.continuation import (
     _audio_t,
     _video_t,
     diffuse_continuation,
+    diffuse_with_suffix,
     resolve_seam,
     seam_window_args,
     suffix_window_args,
@@ -115,8 +116,8 @@ _NEXT = {"tail_from": "next"}
         ),
         ({"tail_from": ""}, True, None, True, "tail_from must be a non-empty video id string"),
         ({"tail_from": 3}, True, None, True, "tail_from must be a non-empty video id string"),
-        (_NEXT, False, _WINDOWS, True, "MiniMax H3 h3_seam.tail_from requires continue_from"),
-        (_NEXT, False, None, True, "MiniMax H3 h3_seam requires long_video_mode=continuation or continue_from"),
+        (_NEXT, False, _WINDOWS, True, "requires a single-window continue_from request (no long_video_mode"),
+        ({"tail_pin": "all"}, False, None, True, "MiniMax H3 h3_seam requires long_video_mode=continuation or"),
         (_NEXT, True, _WINDOWS, True, "requires a single-window continue_from request (no long_video_mode"),
         ({"tail_from": "clip-1"}, True, None, True, "must name the next hop, not the continue_from source"),
         (_NEXT, True, None, False, "tail_from requires the re-noising sampler (Pika H3 Flex)"),
@@ -167,6 +168,36 @@ def test_valid_tail_arms(arm):
     seam = resolve_seam(extra, continuation=None, renoise=True, step_execution=False)
     assert seam == SeamOptions(pin="video", clock="window", return_overlap=True, diag=True, tail_from="next", **fields)
     assert (seam.tail_pin, seam.tail_guide, seam.tail_audio, seam.tail_audio_offset) == expected
+
+
+_HEAD_FREE = {"pin": "video", "clock": "window", "diag": True, **_NEXT}
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [{}, {"tail_audio_offset": 21}, {"tail_pin": "all"}, {"tail_guide": False}, {"tail_audio": "sampled"}],
+)
+def test_head_free_tail_options(fields):
+    seam = resolve_seam({"h3_seam": {**_HEAD_FREE, **fields}}, continuation=None, renoise=True, step_execution=False)
+    assert seam == SeamOptions(pin="video", clock="window", diag=True, tail_from="next", **fields)
+
+
+@pytest.mark.parametrize(
+    "fields,continuation,renoise,match",
+    [
+        ({"return_overlap": True}, None, True, "h3_seam.return_overlap requires continue_from"),
+        ({"tail_audio_offset": 22}, None, True, "integer in [0, continue_overlap_frames)"),
+        ({"pin": "none"}, None, False, "tail_from requires the re-noising sampler (Pika H3 Flex)"),
+        ({"clock": "global"}, _WINDOWS, True, "requires a single-window continue_from request"),
+        ({"pin": "chunk"}, None, True, "pin=chunk requires in-request continuation"),
+        ({"seed_stride": 10007}, None, True, "seed_stride applies to in-request windows"),
+        ({"lookahead": 17}, None, True, "tail_from requires h3_seam.lookahead=0"),
+    ],
+)
+def test_invalid_head_free_tail_options(fields, continuation, renoise, match):
+    extra = {"h3_seam": {**_HEAD_FREE, **fields}}
+    with pytest.raises(OmniClientError, match=re.escape(match)):
+        resolve_seam(extra, continuation=continuation, renoise=renoise, step_execution=False)
 
 
 def test_plan_latent_suffix_takes_the_next_head():
@@ -287,6 +318,68 @@ def test_tail_guide_inserts_after_the_frame0_guide():
     (rows, values, groups), audio_pin = call["pins"]
     assert groups == 7 and audio_pin is None and torch.equal(values, _patchify(suffix.video))
     assert torch.equal(rows, torch.arange(75 * _FRAME_ROWS, 82 * _FRAME_ROWS))
+
+
+@pytest.mark.parametrize("audio_ref", [False, True])
+def test_tail_guide_without_head_goes_first(audio_ref):
+    generator = torch.Generator().manual_seed(14)
+    image = torch.randn(_FRAME_ROWS, 96, generator=generator)
+    ref_audio = torch.randn(2 * 40, 32, generator=generator)
+    refs = [{"kind": "image", "latent_h": LATENT_H, "latent_w": LATENT_W}]
+    if audio_ref:
+        refs.append({"kind": "audio", "ref_audio_t": 40})
+    seam = SeamOptions(pin="video", tail_from="next")
+    kwargs = _kwargs(
+        277,
+        seam=seam,
+        ref_blocks=refs,
+        guide_blocks=None,
+        visual_condition=image,
+        visual_condition_shapes=[(1, LATENT_H, LATENT_W)],
+        audio_condition=ref_audio if audio_ref else None,
+        audio_condition_lengths=[40] if audio_ref else None,
+    )
+    suffix = _suffix(_random_clip(277, 255, 15), start=0)
+    args = window_args(kwargs, ContinuationWindow(0, 277, 0))
+    out = suffix_window_args(seam, args, suffix, head=False)
+    shape = {"latent_t": 7, "latent_h": LATENT_H, "latent_w": LATENT_W}
+    assert out["guide_blocks"] == [{"kind": "video_audio", "frame_index": 255, "ref_audio_t": 37, **shape}]
+    assert out["visual_condition_shapes"] == [(7, LATENT_H, LATENT_W), (1, LATENT_H, LATENT_W)]
+    assert torch.equal(out["visual_condition"], torch.cat((_patchify(suffix.video), image)))
+    tail_audio = minimax_h3_pack_audio_latent(suffix.audio)
+    if audio_ref:
+        assert out["audio_condition_lengths"] == [37, 40]
+        assert torch.equal(out["audio_condition"], torch.cat((tail_audio, ref_audio)))
+    else:
+        assert out["audio_condition_lengths"] == [37] and torch.equal(out["audio_condition"], tail_audio)
+    (rows, values, groups), audio_pin = out["pins"]
+    assert groups == 7 and audio_pin is None and torch.equal(values, _patchify(suffix.video))
+    assert torch.equal(rows, torch.arange(75 * _FRAME_ROWS, 82 * _FRAME_ROWS))
+    packed = minimax_h3_packed_sequence_ref2va_blocks(
+        text_len=5,
+        latent_t=82,
+        latent_h=LATENT_H,
+        latent_w=LATENT_W,
+        audio_t=462,
+        ref_blocks=refs,
+        guide_blocks=out["guide_blocks"],
+        temporal_offset=args["temporal_offset"],
+    )
+    positions = packed["img_position_ids"]
+    video = positions[packed["img_pos"]]
+    conditions = video[~packed["update_mask"]]
+    assert conditions.shape[0] == (7 + 1) * _FRAME_ROWS
+    guide = conditions[: 7 * _FRAME_ROWS].reshape(7, _FRAME_ROWS, 3)
+    target = video[packed["update_mask"]].reshape(82, _FRAME_ROWS, 3)
+    torch.testing.assert_close(guide[..., 0], target[75:, :, 0], rtol=0, atol=1e-9)
+    assert torch.equal(guide[..., 1:], target[75:, :, 1:])
+    audio = positions[packed["audio_pos"]]
+    conditions_audio = audio[~packed["audio_update_mask"]]
+    assert conditions_audio.shape[0] == 2 * (37 + (40 if audio_ref else 0))
+    target_audio = audio[packed["audio_update_mask"]].reshape(2, 462, 3)
+    torch.testing.assert_close(conditions_audio[: 2 * 37].reshape(2, 37, 3), target_audio[:, 425:], rtol=0, atol=1e-9)
+    with pytest.raises(RuntimeError, match="requires the frame-0 continuation guide first"):
+        suffix_window_args(seam, args, suffix)
 
 
 def test_tail_guide_positions_match_the_target_rows():
@@ -456,7 +549,12 @@ def _renoise_windows(seam, prefix, audio_t, suffix=None):
         outputs.append(pipeline.diffuse(**args))
         return outputs[-1]
 
-    result = diffuse_continuation(diffuse, kwargs, window_frames=124, overlap_frames=22, prefix=prefix, suffix=suffix)
+    if prefix is None:
+        result = diffuse_with_suffix(diffuse, kwargs, suffix=suffix, seam=seam, num_frames=124)
+    else:
+        result = diffuse_continuation(
+            diffuse, kwargs, window_frames=124, overlap_frames=22, prefix=prefix, suffix=suffix
+        )
     return result, outputs, model.calls
 
 
@@ -516,6 +614,29 @@ def test_tail_with_trimmed_pin_all_prefix():
     assert torch.equal(audio[..., :36], plan.prefix.audio[..., :36]) and torch.equal(audio[..., -37:], suffix.audio)
     assert torch.equal(video[:, :, :7], plan.prefix.video) and torch.equal(video[:, :, -7:], suffix.video)
     assert int((~calls[0]["update_mask"]).sum()) == (7 + 7 + 1) * _FRAME_ROWS
+
+
+def test_renoise_holds_head_free_tail_pins(monkeypatch):
+    lines = _seam_lines(monkeypatch)
+    suffix = _suffix(_random_clip(124, 102, 16), start=0, num_frames=124)
+    seam = SeamOptions(pin="video", diag=True, tail_from="next")
+    (video, audio), (sampled,), calls = _renoise_windows(seam, None, _audio_t(124), suffix)
+    assert len(calls) == 6 and video.shape[2] == _video_t(124) and audio.shape[-1] == _audio_t(124)
+    assert torch.equal(sampled[0][:, :, -7:], suffix.video)
+    assert torch.equal(video[:, :, -7:], suffix.video) and torch.equal(audio[..., -37:], suffix.audio)
+    assert torch.equal(video[:, :, :-7], sampled[0][:, :, :-7]) and torch.equal(audio[..., :-37], sampled[1][..., :-37])
+    for call in calls[1:]:
+        assert torch.equal(_condition_rows(call), _condition_rows(calls[0]))
+    assert int((~calls[0]["update_mask"]).sum()) == (7 + 1) * _FRAME_ROWS
+    (record,) = _records(lines)
+    assert (record["start"], record["end"], record["overlap"], record["windows"]) == (0, 124, 0, 1)
+    tail = record["tail"]
+    assert tail["video_exact"] is True and (tail["from"], tail["frame_index"], tail["audio_latents"]) == (
+        "next",
+        102,
+        [170, 207],
+    )
+    assert tail["adherence"]["video"] == [0.0] * 7 and len(record["pin_trace"]) == 6
 
 
 def _arange_diffuse(outputs):
@@ -615,6 +736,74 @@ def test_forward_regen_caches_the_next_head_and_rechains(monkeypatch):
     with pytest.raises(OmniClientError, match="tail_from does not support latent_upscale"):
         hop("bad", 277, "h0", tail_from="h2")
     assert len(calls) == 5 and cache.get("bad") is None
+
+
+def _first_hop_chain():
+    pipeline, calls, _ = _pipeline()
+    pipeline._pika_spec = _spec("ref2va")
+    image = torch.randn(_FRAME_ROWS, 96, generator=torch.Generator().manual_seed(17))
+
+    def run(key, frames, **extra):
+        conditioning = _conditioning(
+            "ref2va",
+            frames,
+            ref_blocks=({"kind": "image", "latent_h": LATENT_H, "latent_w": LATENT_W},),
+            visual_condition=image,
+            visual_condition_shapes=((1, LATENT_H, LATENT_W),),
+        )
+        return _run(pipeline, conditioning, {"latent_cache_key": key, **extra})
+
+    run("h0", 277)
+    run("h1", 277, continue_from="h0", h3_seam={"pin": "video", "clock": "window"})
+    return pipeline, calls, image, run
+
+
+def test_forward_regen_first_hop_with_refs(monkeypatch):
+    lines = _seam_lines(monkeypatch)
+    pipeline, calls, image, run = _first_hop_chain()
+    video, _ = run("h0b", 277, h3_seam={"tail_from": "h1"})
+    assert video.shape[1] == 277
+    cache = pipeline._latent_clip_cache
+    h0, h1, h0b = (cache.get(key) for key in ("h0", "h1", "h0b"))
+    call = calls[2]
+    shape = {"latent_t": 7, "latent_h": LATENT_H, "latent_w": LATENT_W}
+    assert call["guide_blocks"] == [{"kind": "video_audio", "frame_index": 255, "ref_audio_t": 37, **shape}]
+    assert call["ref_blocks"] == [{"kind": "image", "latent_h": LATENT_H, "latent_w": LATENT_W}]
+    assert call["visual_condition_shapes"] == [(7, LATENT_H, LATENT_W), (1, LATENT_H, LATENT_W)]
+    assert call["audio_condition_lengths"] == [37] and call["temporal_offset"] == 0.0
+    assert torch.equal(call["visual_condition"], torch.cat((_patchify(h1.video[:, :, :7]), image)))
+    assert torch.equal(call["audio_condition"], minimax_h3_pack_audio_latent(h1.audio[..., :37]))
+    assert call["pins"][0][2] == 7 and call["pins"][1] is None
+    assert (h0b.start_frame, h0b.num_frames) == (0, 277)
+    assert torch.equal(h0b.video[:, :, -7:], h1.video[:, :, :7]) and torch.equal(
+        h0b.audio[..., -37:], h1.audio[..., :37]
+    )
+    assert torch.equal(h0b.video[:, :, -7:], h0.video[:, :, -7:]) and torch.equal(
+        h0b.audio[..., -37:], h0.audio[..., -37:]
+    )
+    assert torch.equal(h0b.video[0, 0, :-7, 0, 0], 300.0 + torch.arange(75, dtype=torch.float32))
+
+    run("h1r", 277, continue_from="h0b", h3_seam={"pin": "video", "clock": "window"})
+    for key in ("visual_condition", "audio_condition"):
+        assert torch.equal(calls[3][key], calls[1][key])
+    assert torch.equal(calls[3]["pins"][0][1], calls[1]["pins"][0][1])
+    records = _records(lines)
+    assert [record["start"] for record in records] == [255, 0, 255]
+    assert records[1]["tail"]["from"] == "h1" and records[1]["tail"]["frame_index"] == 255
+
+
+def test_head_free_tail_rejects_wrong_geometry():
+    pipeline, calls, _, run = _first_hop_chain()
+    for frames, tail_from, match in (
+        (243, "h1", "divisible by 3 for the 40 Hz audio grid, got 221"),
+        (226, "h1", "starts at global frame 255, but this window's last 22 frames start at 204"),
+        (277, "missing", "no cached latents for h3_seam.tail_from='missing'"),
+    ):
+        with pytest.raises(OmniClientError, match=re.escape(match)):
+            run("bad", frames, h3_seam={"tail_from": tail_from})
+    with pytest.raises(OmniClientError, match="return_overlap requires continue_from"):
+        run("bad", 277, h3_seam={"tail_from": "h1", "return_overlap": True})
+    assert len(calls) == 2 and pipeline._latent_clip_cache.get("bad") is None
 
 
 def test_tail_seam_log(monkeypatch):
