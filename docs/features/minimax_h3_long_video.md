@@ -265,11 +265,9 @@ With `continue_return_overlap`, every clip of a shot starts at its window start:
 The audio is cut at the same frames with a 15 ms crossfade. With
 `--pin-head video` or `all` the cut lies in the held video frames of the
 overlap. A window's last overlap audio latent runs past the overlap's final
-frame. With `--pin-head all` the server resamples it. With `video` and `none`
-the continued clip keeps the previous hop's copy of that partial latent, 22
-frames into its window and after the cut, where it can decode as a short audio
-dropout in the film. Shots are joined with a 15 ms crossfade, and the film is
-encoded once.
+frame, and the server samples it again with every `--pin-head` mode, so the
+continued clip does not keep the previous hop's copy of that partial latent.
+Shots are joined with a 15 ms crossfade, and the film is encoded once.
 
 With `--no-return-overlap`, or when the server declares `return_overlap`
 unsupported, a continued clip starts at its first new frame and the clips
