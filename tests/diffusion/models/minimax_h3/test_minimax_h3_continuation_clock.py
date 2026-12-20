@@ -65,6 +65,7 @@ def _window(**options):
         ({"continue_from": "a"}, "global"),
         ({"continue_from": "a", "continuation_clock": "global"}, "global"),
         ({"continue_from": "a", "continuation_clock": "window"}, "window"),
+        ({"continue_into": "b", "continuation_clock": "window"}, "window"),
     ],
 )
 def test_continuation_clock_options(extra, expected):
@@ -74,7 +75,7 @@ def test_continuation_clock_options(extra, expected):
 @pytest.mark.parametrize(
     "extra,match",
     [
-        ({"continuation_clock": "window"}, "requires continue_from"),
+        ({"continuation_clock": "window"}, "requires continue_from or continue_into"),
         (
             {"continuation_clock": "window", "continue_from": "a", "long_video_mode": "continuation"},
             "not to long_video_mode=continuation",
@@ -93,7 +94,7 @@ def test_invalid_continuation_clocks(extra, match):
     "task,media,clock,match",
     [
         ("ref2va", {"image": [b"not an image"]}, "chain", "must be one of global, window"),
-        ("t2va", {}, "window", "requires continue_from"),
+        ("t2va", {}, "window", "requires continue_from or continue_into"),
     ],
 )
 def test_encoder_intake_checks_the_clock_before_loading_references(task, media, clock, match):
@@ -120,14 +121,18 @@ def _hop(pipeline, key, **extra):
     return _run(pipeline, _conditioning("t2va", 124), {"latent_cache_key": key, **extra})
 
 
-def test_window_clock_reaches_continue_from():
+def test_window_clock_reaches_continue_from_and_continue_into():
     pipeline, calls, _ = _pipeline()
     _hop(pipeline, "h0")
     _hop(pipeline, "h1", continue_from="h0")
     _hop(pipeline, "h2", continue_from="h1")
     _hop(pipeline, "h1w", continue_from="h0", continuation_clock="window")
-    assert [call.get("temporal_offset") for call in calls] == [None, 170.0, 340.0, 0.0]
+    _hop(pipeline, "h1r", continue_from="h0", continue_into="h2", continuation_clock="window")
+    _hop(pipeline, "h1g", continue_from="h0", continue_into="h2")
+    assert [call.get("temporal_offset") for call in calls] == [None, 170.0, 340.0, 0.0, 0.0, 170.0]
     assert all(_same(calls[3][key], value) for key, value in calls[1].items() if key != "temporal_offset")
+    assert all(_same(calls[4][key], value) for key, value in calls[5].items() if key != "temporal_offset")
+    assert [block["frame_index"] for block in calls[4]["guide_blocks"]] == [0, 102]
     cache = pipeline._latent_clip_cache
     assert cache.get("h1w").start_frame == cache.get("h1").start_frame == 102
 

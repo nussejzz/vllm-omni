@@ -92,9 +92,9 @@ def resolve_continuation_clock(extra: Mapping[str, Any], task: str) -> str:
     if clock == "window":
         if resolve_long_video_mode(extra, task) == "continuation":
             raise OmniClientError(
-                "MiniMax H3 continuation_clock=window applies to continue_from requests, "
+                "MiniMax H3 continuation_clock=window applies to continue_from and continue_into requests, "
                 "not to long_video_mode=continuation"
             )
-        if resolve_continuation_request(extra) is None:
-            raise OmniClientError("MiniMax H3 continuation_clock=window requires continue_from")
+        if resolve_continuation_request(extra) is None and resolve_continuation_request(extra, CONTINUE_INTO) is None:
+            raise OmniClientError("MiniMax H3 continuation_clock=window requires continue_from or continue_into")
     return clock
