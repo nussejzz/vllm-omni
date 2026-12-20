@@ -242,7 +242,10 @@ Python clients can import `vllm_omni.clients.minimax_h3_long_video` and call
 and optionally a new `--prompt`, adding `continue_into` so that the new clip
 ends with exactly the latents hop k+1 continued from. Its returned clip keeps
 that tail overlap, and both of its ends are spliced at the same connect point
-as before. Hops k-1 and k+1 are not regenerated. A hop keeps its window:
+as before. Hops k-1 and k+1 are not regenerated. With a new `--prompt`, the
+picture can jump at the first frame of that tail overlap, where the new frames
+meet hop k+1's; `--onward` regenerates the rest of the shot instead. A hop
+keeps its window:
 `--window` with another length is refused, because it would move every later
 hop of the shot; plan the film again instead. The server must still hold the
 neighbours' latents, in its LRU or in `latent_cache_dir`; a film with more hops
@@ -277,7 +280,7 @@ The audio is cut at the same frames with a 15 ms crossfade. With
 overlap. A window's last overlap audio latent runs past the overlap's final
 frame, and the server samples it again with every `--pin-head` mode, so the
 continued clip does not keep the previous hop's copy of that partial latent.
-Shots are joined with a 15 ms crossfade, and the film is encoded once.
+Shots are joined with a 30 ms crossfade, and the film is encoded once.
 
 With `--no-return-overlap`, or when the server declares `return_overlap`
 unsupported, a continued clip starts at its first new frame and the clips
