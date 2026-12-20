@@ -734,6 +734,9 @@ def prepare_reference_videos(
     try:
         for index, (item, meta) in enumerate(zip(prepared, metas)):
             source, width, height = item["original_path"], item["width"], item["height"]
+            if tier is not None and (width, height) != (meta["width"], meta["height"]):
+                item["resize"] = (width, height)
+                width, height = meta["width"], meta["height"]
             start, duration = item["start_time_seconds"], item["duration_seconds"]
             if decode_frames:
                 item["frames"] = ReferenceVideoFrames(
