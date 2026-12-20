@@ -6,7 +6,6 @@ import dataclasses
 import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any
 
 PLAN_VERSION = 1
 SPLIT = ("auto", "always", "never")
@@ -62,7 +61,7 @@ class Geometry:
             raise ValueError(f"overlap_frames={overlap} leaves no legal window")
 
     @classmethod
-    def from_capabilities(cls, block: Mapping[str, Any]) -> Geometry:
+    def from_capabilities(cls, block: Mapping[str, object]) -> Geometry:
         declared = {name: block.get(key) for key, name in CAPABILITY_KEYS.items()}
         for key, prefix in CAPABILITY_GRIDS.items():
             grid = block.get(key)
@@ -72,9 +71,9 @@ class Geometry:
         return cls(
             **{name: type(getattr(cls, name))(value) for name, value in declared.items() if value is not None},
             continue_from=block.get("support") != "unsupported",
-            pin_modes=PINS if pin_modes is None else tuple(pin_modes),
+            pin_modes=tuple(pin_modes) if isinstance(pin_modes, (list, tuple)) else PINS,
             return_overlap=block.get("return_overlap") != "unsupported",
-            continue_into=block["continue_into"] if block.get("continue_into") in SUPPORT else "unknown",
+            continue_into=str(block["continue_into"]) if block.get("continue_into") in SUPPORT else "unknown",
         )
 
     @property

@@ -40,6 +40,10 @@ LOSSLESS_CLIPS = {"crf": "0", "preset": "ultrafast", "threads": "0"}
 ASPECT_RATIOS = {"21:9": 21 / 9, "16:9": 16 / 9, "4:3": 4 / 3, "1:1": 1.0, "3:4": 3 / 4, "9:16": 9 / 16}
 
 
+class RequestRefusedError(RuntimeError):
+    pass
+
+
 def ffmpeg(*args: str) -> bytes:
     return subprocess.run(
         ["ffmpeg", "-nostdin", "-hide_banner", "-v", "error", "-y", *args], check=True, capture_output=True
@@ -194,7 +198,8 @@ def submit(base_url: str, fields: dict, files: list[Path]) -> str:
         ]
         response = requests.post(f"{base_url}/v1/videos", files=parts, timeout=600)
     if response.status_code >= 400:
-        raise RuntimeError(f"POST /v1/videos returned {response.status_code}: {response.text}")
+        error = RequestRefusedError if response.status_code < 500 else RuntimeError
+        raise error(f"POST /v1/videos returned {response.status_code}: {response.text}")
     return response.json()["id"]
 
 
@@ -209,7 +214,11 @@ def wait(base_url: str, video_id: str, poll_seconds: float, timeout: float) -> N
             raise
         if job.get("status") == "failed":
             error = job.get("error") or {}
-            raise RuntimeError(f"{video_id} failed ({error.get('code')}): {error.get('message')}")
+            code = error.get("code")
+            refused = isinstance(code, int) and 400 <= code < 500
+            raise (RequestRefusedError if refused else RuntimeError)(
+                f"{video_id} failed ({code}): {error.get('message')}"
+            )
         response.raise_for_status()
         status = job.get("status")
         if status == "completed":
@@ -239,7 +248,7 @@ def generate(
     prompt: str | None,
     regenerate: bool,
     window: int | None = None,
-):
+) -> dict:
     plan, request = manifest["plan"], manifest["request"]
     hop = plan["hops"][index]
     fps = plan["geometry"]["fps"]
@@ -278,8 +287,8 @@ def generate(
         video_id = submit(manifest["base_url"], fields, files)
         print(f"hop {index}: {video_id} ({body['num_frames']} frames, seed {body['seed']})", flush=True)
         wait(manifest["base_url"], video_id, args.poll_seconds, args.timeout)
-    except RuntimeError as exc:
-        if "continue_into" in body["extra_params"] and "continue_into" in str(exc):
+    except RequestRefusedError as exc:
+        if "continue_into" in body["extra_params"]:
             raise RuntimeError(f"{exc}\nthe server refused continue_into: regenerate with --onward instead") from None
         raise
     name = f"hop_{index:03d}_r{reroll}.mp4"
@@ -430,9 +439,14 @@ def cmd_regen(args: argparse.Namespace) -> None:
     out_dir = Path(args.out_dir)
     manifest = load_manifest(out_dir)
     hops = manifest["plan"]["hops"]
+    if not 0 <= args.hop < len(hops):
+        raise ValueError(f"--hop {args.hop} is outside the plan's hops 0 to {len(hops) - 1}")
     end = args.hop + 1
     while args.onward and end < len(hops) and hops[end]["parent"] == end - 1:
         end += 1
+    missing = [index for index in range(args.hop, end) if not manifest["hops"][index].get("file")]
+    if missing:
+        raise ValueError(f"hop {missing[0]} has no clip yet: finish the film with run --resume first")
     for index in range(args.hop, end):
         old = manifest["hops"][index]
         first = index == args.hop

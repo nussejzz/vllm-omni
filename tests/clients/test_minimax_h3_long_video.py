@@ -247,6 +247,8 @@ def test_geometry_from_capabilities(lv):
     for offset, legal in ((0, [124, 226, 328]), (17, [175, 277])):
         grid = {"step": 34, "offset": offset}
         assert lv.Geometry.from_capabilities({**H3_CONTINUATION, "continue_from_grid": grid}).legal_windows() == legal
+    declared = lv.Geometry.from_capabilities({**H3_CONTINUATION, "min_seconds": 4})
+    assert (type(declared.fps), type(declared.max_frames), type(declared.min_seconds)) == (int, int, float)
 
 
 def test_geometry_from_a_partial_block(lv):
@@ -719,7 +721,18 @@ def test_generate_sends_one_request_per_hop(lv, client, server, tmp_path):
     assert len(server.posts) == 3
 
 
-def test_unknown_continue_into_is_tried_and_a_refusal_suggests_onward(lv, client, server, monkeypatch, tmp_path):
+@pytest.mark.parametrize(
+    "refusal",
+    [
+        "MiniMax H3 timeline guides require base H3 weights or FastH3 Omni",
+        "MiniMax H3 timeline guides require cache-free execution; use quality=lossless",
+        "MiniMax H3 timeline guides do not support cache acceleration",
+        "MiniMax H3 timeline guides do not support active LoRA with startup-merge",
+    ],
+)
+def test_unknown_continue_into_is_tried_and_a_refusal_suggests_onward(
+    lv, client, server, monkeypatch, tmp_path, refusal
+):
     plan = lv.plan(500, prompt="p", task="ref2va")
     manifest = job_manifest(lv, plan, {"task": "ref2va"})
     manifest["geometry"]["continue_into"] = "unknown"
@@ -728,19 +741,32 @@ def test_unknown_continue_into_is_tried_and_a_refusal_suggests_onward(lv, client
         manifest["hops"][index] = client.generate(
             tmp_path, manifest, index, args, reroll=0, prompt=None, regenerate=False
         )
-    refusal = "MiniMax H3 continue_into adds a timeline guide at the window's tail, which FastH3 V2 weights do not take"
+    codes: list[int] = []
 
-    def refuse(base_url, video_id, poll_seconds, timeout):
-        if "continue_into" in server.posts[-1]["extra_params"]:
-            raise RuntimeError(f"{video_id} failed (400): {refusal}")
-        raise RuntimeError(f"{video_id} failed (500): out of memory")
+    def fail(base_url, video_id, poll_seconds, timeout):
+        code = codes.pop(0)
+        message = f"{video_id} failed ({code}): {refusal if code == 400 else 'out of memory'}"
+        raise client.RequestRefusedError(message) if code == 400 else RuntimeError(message)
 
-    monkeypatch.setattr(client, "wait", refuse)
+    monkeypatch.setattr(client, "wait", fail)
+    codes.append(400)
     with pytest.raises(RuntimeError, match=f"{refusal}\nthe server refused continue_into: regenerate with --onward"):
         client.generate(tmp_path, manifest, 0, args, reroll=1, prompt=None, regenerate=True)
     assert server.posts[-1]["extra_params"]["continue_into"] == "v1"
+    codes.append(500)
     with pytest.raises(RuntimeError, match="^v3 failed \\(500\\): out of memory$"):
-        client.generate(tmp_path, manifest, 1, args, reroll=1, prompt=None, regenerate=True)
+        client.generate(tmp_path, manifest, 0, args, reroll=2, prompt=None, regenerate=True)
+    assert server.posts[-1]["extra_params"]["continue_into"] == "v1"
+    codes.append(400)
+    with pytest.raises(RuntimeError, match=f"^v4 failed \\(400\\): {refusal}$"):
+        client.generate(tmp_path, manifest, 0, args, reroll=3, prompt=None, regenerate=False)
+    assert "continue_into" not in server.posts[-1]["extra_params"]
+    unknown = {"detail": "continue_into video 'v1' is unknown or has not completed."}
+    monkeypatch.setattr(client.requests, "post", lambda url, files, timeout: http_response(400, unknown))
+    with pytest.raises(
+        RuntimeError, match="returned 400: .*\\nthe server refused continue_into: regenerate with --onward"
+    ):
+        client.generate(tmp_path, manifest, 0, args, reroll=4, prompt=None, regenerate=True)
 
 
 def test_fl2va_sends_the_first_frame_with_the_first_hop_only(lv, client, server, tmp_path):
@@ -826,6 +852,17 @@ def test_run_resume_and_regenerate(lv, client, server, monkeypatch, tmp_path):
     assert [[old["video_id"] for old in hop.get("history", [])] for hop in hops] == [[], ["v1", "v4"], ["v3"]]
     with pytest.raises(SystemExit, match="error: hop 1 has a 277-frame window"):
         client.main(["regen", "--out-dir", str(out), "--hop", "1", "--window", "328"])
+    posts = len(server.posts)
+    for hop in ("3", "-1"):
+        with pytest.raises(SystemExit, match=f"^error: --hop {hop} is outside the plan's hops 0 to 2$"):
+            client.main(["regen", "--out-dir", str(out), "--hop", hop])
+    manifest = client.load_manifest(out)
+    manifest["hops"][2] = {}
+    client.save_manifest(out, manifest)
+    for argv in (["--hop", "2"], ["--hop", "1", "--onward"]):
+        with pytest.raises(SystemExit, match="^error: hop 2 has no clip yet: finish the film with run --resume first$"):
+            client.main(["regen", "--out-dir", str(out), *argv])
+    assert len(server.posts) == posts
     image = tmp_path / "first.png"
     image.write_bytes(b"png")
     with pytest.raises(SystemExit, match="error: an FL2VA plan of several hops takes one first-frame image"):
@@ -1000,8 +1037,12 @@ def test_wait_reports_the_server_error(client, monkeypatch, tmp_path):
     error = {"code": 400, "message": "t2va requires an explicit aspect_ratio"}
     replies = [reply(200, '{"status": "in_progress"}'), reply(400, json.dumps({"status": "failed", "error": error}))]
     monkeypatch.setattr(client.requests, "get", get)
-    with pytest.raises(RuntimeError, match="v1 failed \\(400\\): t2va requires an explicit aspect_ratio"):
+    with pytest.raises(client.RequestRefusedError, match="v1 failed \\(400\\): t2va requires an explicit aspect_ratio"):
         client.wait("http://server", "v1", 0, 60)
+    replies.append(reply(500, json.dumps({"status": "failed", "error": {"code": 500, "message": "out of memory"}})))
+    with pytest.raises(RuntimeError, match="^v1 failed \\(500\\): out of memory$") as failed:
+        client.wait("http://server", "v1", 0, 60)
+    assert not isinstance(failed.value, client.RequestRefusedError)
     for status, body in ((404, '{"detail": "Video not found"}'), (502, "Bad Gateway")):
         replies.append(reply(status, body))
         with pytest.raises(client.requests.HTTPError, match=f"{status} "):
