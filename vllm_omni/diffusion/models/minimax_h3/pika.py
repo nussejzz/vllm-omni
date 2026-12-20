@@ -63,10 +63,6 @@ class PikaSpec:
     denoise_steps: ClassVar[int] = len(PIKA_KNOTS) - 1
 
     @property
-    def conditioning_dtype(self) -> torch.dtype:
-        return torch.float32 if self.numerics_policy == "fp32_conditioning_v1" else torch.bfloat16
-
-    @property
     def base_schedule(self) -> tuple[float, ...]:
         return tuple(knot / 1000 for knot in PIKA_KNOTS)
 
@@ -81,7 +77,7 @@ class PikaSpec:
     def check_request(self, sampling: OmniDiffusionSamplingParams, task: str, *, step_execution: bool = False) -> None:
         if task != self.task:
             raise ValueError(f"{self.name} {self.task} adapter cannot serve task={task}")
-        steps = getattr(sampling, "num_inference_steps", None)
+        steps = sampling.num_inference_steps
         if steps is not None and int(steps) != self.denoise_steps:
             raise ValueError(
                 f"{self.name} requires num_inference_steps={self.denoise_steps} (transformer forwards) or omitted, "
@@ -89,7 +85,7 @@ class PikaSpec:
             )
         if step_execution and steps is None:
             raise ValueError(f"{self.name} step execution requires explicit num_inference_steps={self.denoise_steps}")
-        extra = getattr(sampling, "extra_args", None) or {}
+        extra = sampling.extra_args or {}
         for key, value in (("flow_shift", PIKA_VIDEO_SHIFT), ("audio_flow_shift", PIKA_AUDIO_SHIFT)):
             raw = extra.get(key, value)
             try:
@@ -117,11 +113,11 @@ class PikaSpec:
                 f"{self.name} sizes image references by its release rule; remove "
                 f"reference_resize_mode={extra['reference_resize_mode']!r}"
             )
-        if getattr(sampling, "quality", None) == "high":
+        if sampling.quality == "high":
             raise ValueError(f"{self.name} requires uncached denoising (Cache-DiT skips steps); use quality=lossless")
-        if getattr(sampling, "lora_request", None) is not None:
+        if sampling.lora_request is not None:
             raise ValueError(f"{self.name} serves its startup adapter at scale 1; remove the request-level lora field")
-        num_outputs = getattr(sampling, "num_outputs_per_prompt", None)
+        num_outputs = sampling.num_outputs_per_prompt
         if num_outputs is not None and (isinstance(num_outputs, bool) or num_outputs != 1):
             raise ValueError(
                 f"{self.name} produces one output per request (num_outputs_per_prompt=1); "
@@ -245,13 +241,8 @@ class PikaNoise(RenoiseNoiseSource):
         audio = self.audio(self.initial)
         return video, audio
 
-    def visual_anchor(
-        self,
-        rows: torch.Tensor,
-        shapes: Sequence[Sequence[int]],
-        dtype: torch.dtype = torch.float32,
-    ) -> torch.Tensor:
-        rows = rows.to(device=self.device, dtype=dtype).float()
+    def visual_anchor(self, rows: torch.Tensor, shapes: Sequence[Sequence[int]]) -> torch.Tensor:
+        rows = rows.to(device=self.device, dtype=torch.float32)
         output = []
         offset = 0
         t = PIKA_CONDITION_NOISE_AUG

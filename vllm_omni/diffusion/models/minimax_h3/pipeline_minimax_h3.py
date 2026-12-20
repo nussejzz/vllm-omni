@@ -663,9 +663,7 @@ def _check_replicated_across_dit_ranks(*tensors: torch.Tensor, what: str) -> Non
     group, _, world_size = _dit_rank_world()
     if world_size == 1:
         return
-    fingerprint = torch.stack(
-        [value for tensor in tensors for value in (tensor.double().sum(), tensor.double().square().sum())]
-    )
+    fingerprint = torch.stack([tensor.float().contiguous().view(torch.int32).long().sum() for tensor in tensors])
     high, low = fingerprint.clone(), fingerprint.clone()
     dist.all_reduce(high, op=dist.ReduceOp.MAX, group=group)
     dist.all_reduce(low, op=dist.ReduceOp.MIN, group=group)
@@ -2993,17 +2991,6 @@ class MiniMaxH3Pipeline(
         refinement_anchor = None
         refinement_noise = None
         if pika is not None:
-            unsupported = {
-                "driving audio (audio_mode=lock_source)": locked_audio_rows is not None,
-                "latent refine / init latents": init_latents is not None or refine is not None,
-                "control conditioning": control_rows is not None,
-                "keep_steps": keep_steps is not None,
-            }
-            rejected = [name for name, present in unsupported.items() if present]
-            if rejected:
-                raise OmniClientError(f"{pika.name} does not support {', '.join(rejected)}")
-            if num_steps != pika.denoise_steps:
-                raise ValueError(f"{pika.name} runs {pika.denoise_steps} steps, got {num_steps}")
             sampler = RENOISE_SAMPLER
             video_sigmas = pika.video_sigmas
             audio_sigmas = pika.audio_sigmas
@@ -3017,7 +3004,7 @@ class MiniMaxH3Pipeline(
             )
             initial_video, initial_audio = noise_source.initial_rows()
             _check_replicated_across_dit_ranks(initial_video, initial_audio, what=f"{pika.name} initial noise")
-            logger.info(
+            logger.debug(
                 "%s request: seed=%d noise=%s (initial %d, re-noise %d, augmentation %d), video rows %s, audio rows %s",
                 pika.name,
                 seed,
@@ -3155,7 +3142,7 @@ class MiniMaxH3Pipeline(
             if not condition_shapes:
                 raise ValueError("visual condition shape is missing")
             if noise_source is not None:
-                visual_anchor = noise_source.visual_anchor(visual_anchor, condition_shapes, pika.conditioning_dtype)
+                visual_anchor = noise_source.visual_anchor(visual_anchor, condition_shapes)
             else:
                 visual_anchor = minimax_h3_imgvid_cond_noise_aug_rows(
                     visual_anchor,
@@ -4753,14 +4740,13 @@ class MiniMaxH3Pipeline(
         pika = self._validate_pika_request(sampling, task)
         if pika is not None and (
             control is not None
-            or continuation is not None
             or conditioning.guide_blocks
             or conditioning.video_edit_clean_rows is not None
             or conditioning.audio_edit_clean_rows is not None
         ):
             raise OmniClientError(
                 f"{pika.name} supports plain Ref2VA requests and continue_from/continue_into chains only: "
-                "no control, long_video_mode=continuation, timeline guides or latent-mask editing"
+                "no control, timeline guides or latent-mask editing"
             )
 
         if conditioning.height % 32 or conditioning.width % 32:
@@ -4996,8 +4982,6 @@ class MiniMaxH3Pipeline(
             num_inference_steps=num_steps,
             extra_args=extra,
         )
-        if pika is not None and quality_plan.cache_dit is not None:
-            raise OmniClientError(f"{pika.name} requires uncached denoising (all six forwards); set quality=lossless")
         if quality_plan.cache_dit is not None and getattr(self, "_file_backed_offload", False):
             raise OmniClientError(
                 "MiniMax H3 Cache-DiT cannot be combined with file-backed offload; use quality=lossless."

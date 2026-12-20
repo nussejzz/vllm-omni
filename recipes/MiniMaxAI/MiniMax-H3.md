@@ -1924,6 +1924,11 @@ vllm serve MiniMaxAI/MiniMax-H3 --omni --task-type ref2va --trust-remote-code \
   Leave `--cache-backend` at `none` and do not set `--lora-scale`.
 - Image references are resized as the release does: short edge 1024 on canvases whose short edge is at most 544,
   2048 otherwise, upscaling included, both axes rounded to 32. `reference_resize_mode` is refused.
+- Image references must still pass this server's bounds (aspect ratio 0.4 to 2.5, edges 256 to 5760 pixels), which
+  are narrower than the release's 1:4 to 4:1; a request outside them gets a 400.
+- The release encodes references in upload order. This server keeps the order within each type and packs image
+  references before video references, so give the release the image references first when comparing an image + video
+  request with it.
 - The server sets `torch.backends.cuda.matmul.allow_tf32 = False` and `torch.backends.cudnn.allow_tf32 = True`
   (PyTorch's defaults) for the whole diffusion worker process, and encodes image references with cuDNN TF32
   allowed.

@@ -4,9 +4,13 @@ from __future__ import annotations
 
 import hashlib
 import json
+from datetime import timedelta
+from types import SimpleNamespace
 
 import pytest
 import torch
+import torch.distributed as dist
+import torch.multiprocessing as mp
 from safetensors.torch import save_file
 
 from vllm_omni.diffusion.data import OmniDiffusionConfig
@@ -293,6 +297,17 @@ def test_pika_reference_short_edge_follows_the_release_tiers(height, width, shor
     assert pika_reference_short_edge(height, width) == short_edge
 
 
+def _local_pipe(pika=True):
+    pipe = object.__new__(pipeline_module.MiniMaxH3Pipeline)
+    torch.nn.Module.__init__(pipe)
+    pipe.device = torch.device("cpu")
+    pipe._fasth3 = None
+    pipe.supported_tasks = ("ref2va",)
+    pipe.od_config = OmniDiffusionConfig()
+    pipe._pika_spec = _spec() if pika else None
+    return pipe
+
+
 @pytest.mark.parametrize(
     ("pika", "height", "width", "image", "expected"),
     [
@@ -306,13 +321,7 @@ def test_pika_reference_short_edge_follows_the_release_tiers(height, width, shor
 def test_pika_sizes_image_references_by_the_release_rule(monkeypatch, pika, height, width, image, expected):
     from PIL import Image
 
-    pipe = object.__new__(pipeline_module.MiniMaxH3Pipeline)
-    torch.nn.Module.__init__(pipe)
-    pipe.device = torch.device("cpu")
-    pipe._fasth3 = None
-    pipe.supported_tasks = ("ref2va",)
-    pipe.od_config = OmniDiffusionConfig()
-    pipe._pika_spec = _spec() if pika else None
+    pipe = _local_pipe(pika)
     prepared = []
     prepare = pipeline_module.prepare_encoder_inputs
 
@@ -327,6 +336,15 @@ def test_pika_sizes_image_references_by_the_release_rule(monkeypatch, pika, heig
         pipe._prepare_local_conditioning(prompt, sampling, request_context={})
     assert prepared[0].images[0].size == expected
     assert prepared[0].media.images[0].shape == (expected[1], expected[0], 3)
+
+
+def test_pika_refuses_an_invalid_request_before_encoding(monkeypatch):
+    encoded = []
+    monkeypatch.setattr(pipeline_module, "prepare_encoder_inputs", lambda *args, **kwargs: encoded.append(args))
+    sampling = _sampling(num_inference_steps=4, extra_args={"task": "ref2va"})
+    with pytest.raises(OmniClientError, match="num_inference_steps=6"):
+        _local_pipe()._prepare_local_conditioning({"prompt": "reference"}, sampling, request_context={})
+    assert not encoded
 
 
 def test_pika_long_video_needs_an_explicit_full_mode():
@@ -350,13 +368,14 @@ def _startup_pipe(partition="ref2va", base_schedule=None):
 
 def test_pika_startup_mode_is_claimed_only_by_a_pika_lora_path(tmp_path):
     _artifact(tmp_path)
-    previous = torch.backends.cuda.matmul.allow_tf32
+    previous = (torch.backends.cuda.matmul.allow_tf32, torch.backends.cudnn.allow_tf32)
     try:
+        torch.backends.cuda.matmul.allow_tf32, torch.backends.cudnn.allow_tf32 = True, False
         pipe = _startup_pipe()
         spec = pipe._resolve_startup_pika(OmniDiffusionConfig(lora_path=str(tmp_path), lora_scale=1.0), modular=False)
         assert spec is not None and spec.task == "ref2va"
         assert pipe.diffusion_lora_fixed_adapter is True
-        assert torch.backends.cuda.matmul.allow_tf32 is False
+        assert (torch.backends.cuda.matmul.allow_tf32, torch.backends.cudnn.allow_tf32) == (False, True)
         base = _startup_pipe()
         assert base._resolve_startup_pika(OmniDiffusionConfig(lora_path=None), modular=False) is None
         assert not hasattr(base, "diffusion_lora_fixed_adapter") or base.diffusion_lora_fixed_adapter is not True
@@ -392,7 +411,7 @@ def test_pika_startup_mode_is_claimed_only_by_a_pika_lora_path(tmp_path):
             is not None
         )
     finally:
-        torch.backends.cuda.matmul.allow_tf32 = previous
+        torch.backends.cuda.matmul.allow_tf32, torch.backends.cudnn.allow_tf32 = previous
 
 
 def test_pika_refuses_a_separate_encoder_stage_and_the_fl2va_adapter(tmp_path):
@@ -509,20 +528,15 @@ def test_pika_noise_matches_reference_external_layout_and_isolates_rng():
     assert torch.equal(global_state, torch.random.get_rng_state())
 
 
-@pytest.mark.parametrize("task", ["fl2va", "ref2va"])
-def test_pika_condition_precision_and_fixed_augmentation(task):
-    spec = _spec(task)
+def test_pika_condition_precision_and_fixed_augmentation():
     rows = torch.linspace(-1.001, 1.001, 2 * 6 * 96).reshape(12, 96)
     shapes = [(1, 4, 6), (1, 4, 6)]
-    actual = _noise().visual_anchor(rows, shapes, spec.conditioning_dtype)
+    actual = _noise().visual_anchor(rows, shapes)
     generator = torch.Generator().manual_seed(42 + 7919)
     eps = torch.cat([_video_rows(torch.randn(1, 1, 24, 4, 6, generator=generator)) for _ in shapes])
-    clean = rows.to(spec.conditioning_dtype).float()
-    expected = 0.999 * clean + (1.0 - 0.999) * eps
-    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
-    assert spec.conditioning_dtype == (torch.float32 if task == "ref2va" else torch.bfloat16)
+    torch.testing.assert_close(actual, 0.999 * rows + (1.0 - 0.999) * eps, rtol=0, atol=0)
     with pytest.raises(ValueError, match="do not match"):
-        _noise().visual_anchor(rows, [(1, 4, 6)], spec.conditioning_dtype)
+        _noise().visual_anchor(rows, [(1, 4, 6)])
 
 
 def test_renoise_is_internal_and_matches_pika_add_noise():
@@ -709,7 +723,7 @@ def test_pika_request_preparation_uses_release_noise_and_pins_anchors():
     initial_video, initial_audio = expected.initial_rows()
     torch.testing.assert_close(inputs["video_rows"][branch.update_mask], initial_video, rtol=0, atol=0)
     torch.testing.assert_close(inputs["audio_rows"], initial_audio, rtol=0, atol=0)
-    anchor = expected.visual_anchor(clean, [(1, 4, 6)], spec.conditioning_dtype)
+    anchor = expected.visual_anchor(clean, [(1, 4, 6)])
     torch.testing.assert_close(inputs["cond_anchor"], anchor, rtol=0, atol=0)
     assert inputs["sigmas_video"] == pika_sigmas(12.0)
     assert inputs["sigmas_audio"] == pika_sigmas(3.0)
@@ -730,28 +744,6 @@ def test_pika_request_preparation_uses_release_noise_and_pins_anchors():
     torch.testing.assert_close(video[~branch.update_mask], anchor, rtol=0, atol=0)
     for call in model.calls:
         torch.testing.assert_close(call["video_rows"][~branch.update_mask], anchor, rtol=0, atol=0)
-    with pytest.raises(OmniClientError, match="does not support"):
-        pipe._build_denoise_inputs(
-            task="ref2va",
-            text_embeddings=torch.ones(3, 8),
-            text_tags=torch.ones(3, dtype=torch.long),
-            seed=42,
-            latent_t=2,
-            latent_h=4,
-            latent_w=6,
-            audio_t=3,
-            num_frames=22,
-            num_steps=6,
-            video_shift=12.0,
-            audio_shift=3.0,
-            base_schedule=spec.base_schedule,
-            visual_condition=clean,
-            visual_condition_shape=(1, 4, 6),
-            audio_condition=None,
-            ref_audio_t=None,
-            ref_blocks=[{"kind": "image", "latent_h": 4, "latent_w": 6}],
-            locked_audio_rows=torch.zeros(6, 32),
-        )
 
 
 def test_base_build_inputs_unchanged_without_pika():
@@ -923,15 +915,23 @@ def _pika_pipeline():
     return pipeline, calls
 
 
+def _run_pika(pipeline, conditioning, extra, control_media=None):
+    pipeline._prepare_request_inputs = lambda _prompt, sampling: pipeline._prepare_encoder_conditioning_inputs(
+        conditioning, sampling, control_media=control_media
+    )
+    request = SimpleNamespace(prompts=["prompt"], sampling_params=_sampling(extra_args=extra, seed=7))
+    return pipeline.forward(request).output
+
+
 def test_pika_chains_continue_from_and_continue_into_under_its_contract():
-    from .test_minimax_h3_latent_cache import _conditioning, _run
+    from .test_minimax_h3_latent_cache import _conditioning
 
     pipeline, calls = _pika_pipeline()
     chain = {"continuation_pin": "video"}
-    _run(pipeline, _conditioning("ref2va", 124), {"latent_cache_key": "h0"})
-    _run(pipeline, _conditioning("ref2va", 124), {"latent_cache_key": "h1", "continue_from": "h0", **chain})
-    _run(pipeline, _conditioning("ref2va", 124), {"latent_cache_key": "h2", "continue_from": "h1", **chain})
-    _run(
+    _run_pika(pipeline, _conditioning("ref2va", 124), {"latent_cache_key": "h0"})
+    _run_pika(pipeline, _conditioning("ref2va", 124), {"latent_cache_key": "h1", "continue_from": "h0", **chain})
+    _run_pika(pipeline, _conditioning("ref2va", 124), {"latent_cache_key": "h2", "continue_from": "h1", **chain})
+    _run_pika(
         pipeline,
         _conditioning("ref2va", 124),
         {"latent_cache_key": "h1b", "continue_from": "h0", "continue_into": "h2", **chain},
@@ -951,13 +951,71 @@ def test_pika_chains_continue_from_and_continue_into_under_its_contract():
         ({"long_video": True}, "one window per request"),
         ({"flow_shift": 6.0}, "flow_shift=12"),
         ({"keep_steps": 2}, "keep_steps"),
+        ({"audio_mode": "lock_source"}, "audio_mode=native"),
         ({"latent_refine": 0.4}, "latent_refine"),
     ],
 )
 def test_pika_pipeline_requests_refuse_other_sampling(extra, match):
-    from .test_minimax_h3_latent_cache import _conditioning, _run
+    from .test_minimax_h3_latent_cache import _conditioning
 
     pipeline, calls = _pika_pipeline()
     with pytest.raises(OmniClientError, match=match):
-        _run(pipeline, _conditioning("ref2va", 124), extra)
+        _run_pika(pipeline, _conditioning("ref2va", 124), extra)
     assert not calls
+
+
+@pytest.mark.parametrize(
+    "media,extra,control_media",
+    [
+        (
+            {
+                "guide_blocks": ({"kind": "image", "frame_index": 0, "latent_h": 4, "latent_w": 6},),
+                "guide_visual_condition": torch.zeros(6, 96),
+            },
+            {},
+            None,
+        ),
+        ({"video_edit_clean_rows": torch.zeros(12, 96), "video_edit_mask": torch.ones(2, 4, 6)}, {}, None),
+        (
+            {
+                "audio_edit_clean_rows": torch.zeros(6, 32),
+                "audio_edit_mask": torch.ones(2, 3),
+                "audio_edit_source_t": 3,
+            },
+            {},
+            None,
+        ),
+        ({}, {"canny": {}}, {"control_path": "/unused/control.mp4"}),
+    ],
+    ids=["timeline_guides", "video_latent_edit", "audio_latent_edit", "control"],
+)
+def test_pika_pipeline_requests_refuse_guides_control_and_latent_edits(media, extra, control_media):
+    from .test_minimax_h3_latent_cache import _conditioning
+
+    pipeline, calls = _pika_pipeline()
+    pipeline.partition = "ref2va"
+    pipeline.od_config.controlnet_model_path = "/unused/controlnet"
+    with pytest.raises(OmniClientError, match="plain Ref2VA requests and continue_from/continue_into chains only"):
+        _run_pika(pipeline, _conditioning("ref2va", 124, **media), extra, control_media)
+    assert not calls
+
+
+def _replication_worker(rank, rendezvous):
+    dist.init_process_group(
+        "gloo", init_method=f"file://{rendezvous}", rank=rank, world_size=2, timeout=timedelta(seconds=45)
+    )
+    try:
+        pipeline_module._dit_rank_world = lambda: (dist.group.WORLD, rank, 2)
+        video, audio = _noise(42).initial_rows()
+        pipeline_module._check_replicated_across_dit_ranks(video, audio, what="noise")
+        if rank == 1:
+            video = video.clone()
+            video[0, 0] = torch.nextafter(video[0, 0], torch.tensor(float("inf")))
+        with pytest.raises(RuntimeError, match="noise differs across 2 DiT ranks"):
+            pipeline_module._check_replicated_across_dit_ranks(video, audio, what="noise")
+    finally:
+        dist.destroy_process_group()
+
+
+def test_noise_replication_guard_refuses_ranks_whose_noise_differs(tmp_path):
+    mp.spawn(_replication_worker, args=(str(tmp_path / "rendezvous"),), nprocs=2)

@@ -1022,12 +1022,7 @@ class MiniMaxH3VideoVAE(nn.Module, DistributedVaeMixin):
                 for device in devices:
                     with self.device_module.device(device):
                         self.device_module.manual_seed(MINIMAX_H3_KEYFRAME_ENCODE_SEED)
-                cudnn_tf32 = self.keyframe_encode_cudnn_tf32
-                with (
-                    _minimax_h3_keyframe_encode_context(parameter.device)
-                    if cudnn_tf32 is None
-                    else _minimax_h3_keyframe_encode_context(parameter.device, cudnn_tf32=cudnn_tf32)
-                ):
+                with _minimax_h3_keyframe_encode_context(parameter.device, cudnn_tf32=self.keyframe_encode_cudnn_tf32):
                     latent = self.model.encode_images(
                         image,
                         use_fp16_latent=True,
