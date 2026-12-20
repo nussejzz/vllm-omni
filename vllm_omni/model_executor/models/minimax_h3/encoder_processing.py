@@ -27,7 +27,6 @@ from vllm_omni.model_executor.models.minimax_h3.conditioning import (
 )
 from vllm_omni.model_executor.models.minimax_h3.continuation_request import (
     continuation_output_frames,
-    resolve_continuation_clock,
     resolve_continuation_request,
     window_frame_index,
 )
@@ -36,6 +35,7 @@ from vllm_omni.model_executor.models.minimax_h3.long_video import (
     MINIMAX_H3_MIN_OUTPUT_SECONDS,
     check_continuation_conditions,
     max_output_seconds,
+    resolve_continuation_clock,
     resolve_long_video_mode,
 )
 from vllm_omni.model_executor.models.minimax_h3.preprocessing import (

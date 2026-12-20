@@ -106,7 +106,6 @@ from vllm_omni.model_executor.models.minimax_h3.continuation_request import (
     CONTINUE_INTO,
     ContinuationRequest,
     latent_cache_dir,
-    resolve_continuation_clock,
     resolve_continuation_request,
     window_frame_index,
 )
@@ -119,6 +118,7 @@ from vllm_omni.model_executor.models.minimax_h3.encoder_processing import (
 )
 from vllm_omni.model_executor.models.minimax_h3.long_video import (
     check_continuation_conditions,
+    resolve_continuation_clock,
     validate_encoded_frame_limit,
 )
 from vllm_omni.model_executor.models.minimax_h3.preprocessing import (
@@ -5617,7 +5617,7 @@ class MiniMaxH3Pipeline(
                     timeline_guides=continuation_uses_timeline_guides(context["task"]),
                     pin=context.get("continuation_pin", "none"),
                     suffix=suffix,
-                    clock=context.get("continuation_clock", "global"),
+                    clock=context["continuation_clock"],
                 )
             check_request_cancellation()
             # Continuations stay on the base canvas, so an upscaled clip is cached
@@ -5845,7 +5845,7 @@ class MiniMaxH3Pipeline(
                 timeline_guide=True,
                 audio_origin=_audio_t(prefix.start_frame),
                 pin=context.get("continuation_pin", "none"),
-                clock=context.get("continuation_clock", "global"),
+                clock=context["continuation_clock"],
             )
         inputs = self._build_denoise_inputs(
             **denoise_kwargs,

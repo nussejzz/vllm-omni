@@ -3,14 +3,16 @@
 """Shared long-video request limits for encoder and diffusion entry points."""
 
 from collections.abc import Mapping, Sequence
-from typing import Any
+from typing import Any, Literal
 
 from vllm_omni.errors import OmniClientError
+from vllm_omni.model_executor.models.minimax_h3.continuation_request import (
+    CONTINUE_INTO,
+    FRAME_GRID_OFFSET,
+    NEW_FRAME_GROUP,
+    resolve_continuation_request,
+)
 
-# The hidden overlap sits on the 17n+5 grid, so the new frames after it come in
-# whole 17-frame groups of five latents each.
-NEW_FRAME_GROUP = 17
-FRAME_GRID_OFFSET = 5
 MINIMAX_H3_FPS = 24
 MINIMAX_H3_MIN_OUTPUT_SECONDS = 4.0
 MINIMAX_H3_MAX_OUTPUT_SECONDS = 15.0
@@ -33,6 +35,25 @@ def resolve_long_video_mode(extra: Mapping[str, Any], task: str) -> str:
             f"MiniMax H3 continuation supports {', '.join(MINIMAX_H3_CONTINUATION_TASKS)} requests, got {task!r}"
         )
     return mode
+
+
+CONTINUATION_CLOCK = "continuation_clock"
+CONTINUATION_CLOCKS = ("global", "window")
+
+
+def resolve_continuation_clock(extra: Mapping[str, Any], task: str) -> Literal["global", "window"]:
+    clock = extra.get(CONTINUATION_CLOCK, "global")
+    if clock not in CONTINUATION_CLOCKS:
+        raise OmniClientError(f"MiniMax H3 continuation_clock must be one of {', '.join(CONTINUATION_CLOCKS)}")
+    if clock == "window":
+        if resolve_long_video_mode(extra, task) == "continuation":
+            raise OmniClientError(
+                "MiniMax H3 continuation_clock=window applies to continue_from and continue_into requests, "
+                "not to long_video_mode=continuation"
+            )
+        if resolve_continuation_request(extra) is None and resolve_continuation_request(extra, CONTINUE_INTO) is None:
+            raise OmniClientError("MiniMax H3 continuation_clock=window requires continue_from or continue_into")
+    return clock
 
 
 def check_continuation_conditions(task: str, keyframe_frame_indices: Sequence[int]) -> None:
