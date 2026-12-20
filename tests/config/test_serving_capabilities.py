@@ -6,7 +6,6 @@ import itertools
 import json
 from dataclasses import asdict, replace
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 from transformers import Qwen3OmniMoeConfig, Qwen3OmniMoeThinkerConfig
@@ -18,6 +17,7 @@ from vllm_omni.diffusion.capability_resolvers import MINIMAX_H3_CAPABILITIES, re
 from vllm_omni.diffusion.model_metadata import get_diffusion_model_metadata
 from vllm_omni.diffusion.registry import _DIFFUSION_MODELS
 from vllm_omni.errors import OmniClientError
+from vllm_omni.inputs.data import OmniDiffusionSamplingParams
 from vllm_omni.model_executor.models.audex.pipeline import (
     AUDEX_THINKER_ONLY_PIPELINE,
     AUDEX_TTA_PIPELINE,
@@ -487,7 +487,7 @@ def test_h3_continuation_geometry_describes_the_request_validator():
     )
 
     def window(num_frames, **extra):
-        sampling = SimpleNamespace(
+        sampling = OmniDiffusionSamplingParams(
             fps=fps, num_frames=num_frames, height=768, width=1344, extra_args={"aspect_ratio": "16:9", **extra}
         )
         try:
@@ -535,8 +535,9 @@ def test_h3_continuation_store_follows_the_resolved_latent_cache_size(clips, cap
         assert continuation.latent_store == LatentStore(capacity=capacity, persistent=False)
 
 
-def test_h3_conflicting_latent_cache_sizes_leave_capacity_unknown():
-    stages = [{"diffusion_config": {"additional_config": {LATENT_CACHE_CLIPS_CONFIG: clips}}} for clips in (4, 8)]
+@pytest.mark.parametrize("sizes", [(4, 8), (True,), ("64",), (64.0,), (-1,)])
+def test_h3_conflicting_or_invalid_latent_cache_sizes_leave_capacity_unknown(sizes):
+    stages = [{"diffusion_config": {"additional_config": {LATENT_CACHE_CLIPS_CONFIG: clips}}} for clips in sizes]
     for continuation in _h3_continuations(resolve_minimax_h3_capabilities(MINIMAX_H3_CAPABILITIES, stages)):
         assert continuation.support == "supported"
         assert continuation.latent_store == LatentStore(persistent=False)
@@ -607,6 +608,29 @@ def test_h3_fasth3_checkpoint_on_the_split_pipeline_leaves_continue_into_unknown
     stages = _h3_stages("structured_native", {"task_type": "t2va", "model": str(tmp_path)})
     for continuation in _h3_continuations(resolve_minimax_h3_capabilities(MINIMAX_H3_CAPABILITIES, stages)):
         assert (continuation.pin_modes, continuation.continue_into) == (("none", "video", "all"), "unknown")
+
+
+@pytest.mark.parametrize(
+    "options,continue_into",
+    [
+        ({"cache_backend": "tea_cache"}, "unsupported"),
+        ({"cache_backend": "cache_dit"}, "unknown"),
+        ({"lora_path": "/adapters/h3.safetensors", "lora_application": "startup-merge"}, "unsupported"),
+        ({"lora_path": "/adapters/h3.safetensors", "lora_application": "startup-merge", "lora_scale": 0.0}, "unknown"),
+        ({"lora_path": "/adapters/h3.safetensors", "lora_application": "runtime"}, "unknown"),
+    ],
+)
+@pytest.mark.parametrize("config_format", ["legacy", "structured_native", "structured_generic"])
+def test_h3_deployments_that_refuse_timeline_guides_refuse_continue_into(config_format, options, continue_into):
+    stages = _h3_stages(config_format, {"task_type": "t2va", **options})
+    for continuation in _h3_continuations(resolve_minimax_h3_capabilities(MINIMAX_H3_CAPABILITIES, stages)):
+        assert (continuation.pin_modes, continuation.continue_into) == (("none", "video", "all"), continue_into)
+
+
+def test_h3_stages_that_disagree_on_the_cache_backend_leave_continue_into_unknown():
+    stages = [{"diffusion_config": {"cache_backend": backend}} for backend in ("none", "tea_cache")]
+    for continuation in _h3_continuations(resolve_minimax_h3_capabilities(MINIMAX_H3_CAPABILITIES, stages)):
+        assert continuation.continue_into == "unknown"
 
 
 def test_h3_conflicting_execution_modes_leave_the_options_unknown():
