@@ -19,6 +19,7 @@ from vllm_omni.model_executor.models.minimax_h3.long_video import resolve_long_v
 from .packed_tokens import minimax_h3_patchify_video_latent
 
 if TYPE_CHECKING:
+    from vllm_omni.diffusion.request import OmniDiffusionRequest
     from vllm_omni.inputs.data import OmniDiffusionSamplingParams
 
 PIKA_BASE_REPO = "MiniMaxAI/MiniMax-H3"
@@ -58,6 +59,10 @@ def pika_tier(height: int, width: int) -> tuple[int, int]:
     return next((tier for tier in PIKA_TIERS if tier[0] >= min(height, width)), PIKA_TIERS[-1])
 
 
+def pika_reference_sizing(height: int, width: int) -> tuple[int, tuple[int, int]]:
+    return pika_reference_short_edge(height, width), pika_tier(height, width)
+
+
 def describe_pika_sigmas() -> str:
     video, audio = pika_sigmas(PIKA_VIDEO_SHIFT), pika_sigmas(PIKA_AUDIO_SHIFT)
     return "video=" + ",".join(f"{s:.8f}" for s in video) + " audio=" + ",".join(f"{s:.8f}" for s in audio)
@@ -85,6 +90,11 @@ class PikaSpec:
     @property
     def audio_sigmas(self) -> list[float]:
         return pika_sigmas(PIKA_AUDIO_SHIFT)
+
+    def fill_request_defaults(self, request: OmniDiffusionRequest) -> OmniDiffusionRequest:
+        if request.sampling_params.num_inference_steps is None:
+            request.sampling_params.num_inference_steps = self.denoise_steps
+        return request
 
     def check_request(self, sampling: OmniDiffusionSamplingParams, task: str) -> None:
         if task != self.task:
@@ -194,6 +204,16 @@ def read_pika_spec(path: str | Path) -> PikaSpec | None:
         numerics_policy=manifest["numerics_policy"],
         weights_path=str(weights),
     )
+
+
+def read_startup_pika_spec(lora_path: str | list[str] | None) -> PikaSpec | None:
+    if isinstance(lora_path, (list, tuple)):
+        if len(lora_path) != 1:
+            if any(read_pika_spec(path) is not None for path in lora_path):
+                raise ValueError("Pika H3 Flex must be the only --lora-path adapter")
+            return None
+        lora_path = lora_path[0]
+    return read_pika_spec(lora_path) if lora_path else None
 
 
 def mismatched_base_revision(revision: str | None, model: str | None) -> str | None:
