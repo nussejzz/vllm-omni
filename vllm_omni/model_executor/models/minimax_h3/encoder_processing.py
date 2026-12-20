@@ -37,6 +37,7 @@ from vllm_omni.model_executor.models.minimax_h3.long_video import (
 )
 from vllm_omni.model_executor.models.minimax_h3.preprocessing import (
     MINIMAX_H3_OUTPUT_SHORT_EDGE,
+    MINIMAX_H3_REFERENCE_IMAGE_SHORT_EDGE,
     load_minimax_h3_images,
     resolve_minimax_h3_aspect_ratio,
     resolve_minimax_h3_output_canvas,
@@ -302,6 +303,7 @@ def _prepare_encoder_images(
     width: int,
     guided: bool = False,
     reference_resize_mode: str | None = None,
+    reference_short_edge: int = MINIMAX_H3_REFERENCE_IMAGE_SHORT_EDGE,
 ) -> list[Any]:
     if not images:
         return []
@@ -312,7 +314,10 @@ def _prepare_encoder_images(
         return [
             image.resize(
                 resolve_minimax_h3_reference_image_shape(
-                    image, max_area=max_area, reference_resize_mode=reference_resize_mode
+                    image,
+                    max_area=max_area,
+                    reference_resize_mode=reference_resize_mode,
+                    short_edge=reference_short_edge,
                 ),
                 Image.Resampling.LANCZOS,
             )
@@ -586,6 +591,7 @@ def prepare_encoder_inputs(
     sampling: Any,
     *,
     task: str | None = None,
+    reference_short_edge_for_canvas: Callable[[int, int], int] | None = None,
     prepared_reference_videos: list[dict[str, Any]] | None = None,
     refine_source_video: bool = False,
 ) -> PreparedEncoderInputs:
@@ -744,13 +750,19 @@ def prepare_encoder_inputs(
         ]
     timeline_guides = prepare_timeline_guides(raw_guides, width=width, height=height, num_frames=num_frames)
 
+    reference_resize_mode = extra_args.get("reference_resize_mode")
+    reference_short_edge = MINIMAX_H3_REFERENCE_IMAGE_SHORT_EDGE
+    if reference_short_edge_for_canvas is not None:
+        reference_resize_mode = "diffusers"
+        reference_short_edge = reference_short_edge_for_canvas(height, width)
     images = _prepare_encoder_images(
         task,
         raw_images,
         height=height,
         width=width,
         guided=bool(timeline_guides),
-        reference_resize_mode=extra_args.get("reference_resize_mode"),
+        reference_resize_mode=reference_resize_mode,
+        reference_short_edge=reference_short_edge,
     )
     keyframe_indices = _resolve_fl2va_keyframe_indices(extra_args, len(images)) if task == "fl2va" else []
     if resolve_long_video_mode(extra_args, task) == "continuation":
