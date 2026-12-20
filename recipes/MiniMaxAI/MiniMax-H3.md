@@ -1945,10 +1945,10 @@ vllm serve MiniMaxAI/MiniMax-H3 --omni --task-type ref2va --trust-remote-code \
 - Each request runs six transformer forwards on the release's knots `1000/750/500/250/100/40/0`, shifted by 12
   (video) and 3 (audio), with the release's re-noising sampler, its three noise streams (`seed`, `seed + 1`,
   `seed + 7919`) and its conditioning numerics. `num_inference_steps` (6), `flow_shift` (12) and
-  `audio_flow_shift` (3) may be sent or omitted; other values, `sampler`, `num_outputs_per_prompt` above 1,
-  `quality=high`, `keep_steps`, `latent_refine`, timeline guides, control, latent-mask editing,
-  `audio_mode=lock_source` and `long_video_mode=continuation` are refused. A request with `long_video: true`
-  must also send `long_video_mode: full`.
+  `audio_flow_shift` (3) may be sent or omitted; other values, `sampler`, custom `sigmas` or `timesteps`,
+  `num_outputs_per_prompt` above 1, `quality=high`, `keep_steps`, `latent_refine`, timeline guides, control,
+  latent-mask editing, `audio_mode=lock_source` and `long_video_mode=continuation` are refused. A request with
+  `long_video: true` must also send `long_video_mode: full`.
 - `continue_from` and `continue_into` chains run under the same sampler; the rows that `continuation_pin` and
   `continue_into` hold are replaced in every step's x0 before re-noising.
 - `ref2va/` requires `--task-type ref2va` and encodes references in the diffusion stage, so a separate encoder

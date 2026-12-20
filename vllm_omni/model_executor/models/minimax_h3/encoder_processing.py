@@ -631,6 +631,7 @@ def prepare_encoder_inputs(
     *,
     task: str | None = None,
     reference_short_edge_for_canvas: Callable[[int, int], int] | None = None,
+    reference_video_tier_for_canvas: Callable[[int, int], tuple[int, int]] | None = None,
     prepared_reference_videos: list[dict[str, Any]] | None = None,
     refine_source_video: bool = False,
     reference_audio: ReferenceAudioEncodings | None = None,
@@ -838,6 +839,9 @@ def prepare_encoder_inputs(
                         workdir=workdir,
                         start_time_seconds=extra_args.get("start_time_seconds"),
                         frame_workers=reference_frame_workers(),
+                        tier=None
+                        if reference_video_tier_for_canvas is None
+                        else reference_video_tier_for_canvas(height, width),
                     )
                 audio_pool = ThreadPoolExecutor(max_workers=1)
                 try:
@@ -876,6 +880,14 @@ def prepare_encoder_inputs(
                             full_frames = video.numpy()
                         else:
                             full_frames = load_video_frames(item["prepared_path"])
+                            video = None
+                        if "resize" in item:
+                            full_frames = np.stack(
+                                [
+                                    np.asarray(Image.fromarray(frame).resize(item["resize"], Image.Resampling.LANCZOS))
+                                    for frame in full_frames
+                                ]
+                            )
                             video = None
                         if not refine_source_video:
                             encoded_video_inputs.append(video if video is not None else _frames_to_tensor(full_frames))
