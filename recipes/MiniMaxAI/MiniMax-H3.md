@@ -1943,10 +1943,10 @@ vllm serve MiniMaxAI/MiniMax-H3 --omni --task-type ref2va --trust-remote-code \
 - Each request runs six transformer forwards on the release's knots `1000/750/500/250/100/40/0`, shifted by 12
   (video) and 3 (audio), with the release's re-noising sampler, its three noise streams (`seed`, `seed + 1`,
   `seed + 7919`) and its conditioning numerics. `num_inference_steps` (6), `flow_shift` (12) and
-  `audio_flow_shift` (3) may be sent or omitted; other values, `sampler`, `num_outputs_per_prompt` above 1,
-  `quality=high`, `keep_steps`, `latent_refine`, timeline guides, control, latent-mask editing,
-  `audio_mode=lock_source`, `long_video_mode=continuation` and `continue_from` are refused. A request with
-  `long_video: true` must also send `long_video_mode: full`.
+  `audio_flow_shift` (3) may be sent or omitted; other values, `sampler`, custom `sigmas` or `timesteps`,
+  `num_outputs_per_prompt` above 1, `quality=high`, `keep_steps`, `latent_refine`, timeline guides, control,
+  latent-mask editing, `audio_mode=lock_source`, `long_video_mode=continuation` and `continue_from` are refused.
+  A request with `long_video: true` must also send `long_video_mode: full`.
 - `ref2va/` requires `--task-type ref2va` and encodes references in the diffusion stage, so a separate encoder
   stage (`text_encoder: false` or `vae_encoder: false`) is refused. The `fl2va/` adapter is refused at startup.
   Leave `--cache-backend` at `none` and do not set `--lora-scale`.
