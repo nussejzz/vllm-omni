@@ -80,7 +80,11 @@ from vllm_omni.entrypoints.openai.video_api_utils import (
     validate_control_media_file,
 )
 from vllm_omni.errors import OmniClientError
-from vllm_omni.model_executor.models.minimax_h3.continuation_request import persisted_clip_path
+from vllm_omni.model_executor.models.minimax_h3.continuation_request import (
+    CONTINUE_FROM,
+    CONTINUE_INTO,
+    persisted_clip_path,
+)
 from vllm_omni.model_extras import get_proxy_stream_spec_resolver
 from vllm_omni.model_extras.cosmos3 import admit_multiview_uploads, has_multiview_upload_indexes
 
@@ -617,25 +621,29 @@ async def validate_latent_continuation_source(
     request: VideoGenerationRequest,
 ) -> str | None:
     """Return ``extra_params["continue_from"]`` once it names a completed job of this server."""
-    source = (request.extra_params or {}).get("continue_from")
-    if source is None:
-        return None
+    sources = {key: (request.extra_params or {}).get(key) for key in (CONTINUE_FROM, CONTINUE_INTO)}
+    for key, source in sources.items():
+        if source is not None:
+            await _require_latent_source(handler, key, source)
+    return sources[CONTINUE_FROM]
+
+
+async def _require_latent_source(handler: OmniOpenAIServingVideo, key: str, source: object) -> None:
     if not handler.supports_latent_continuation:
         raise HTTPException(
             status_code=HTTPStatus.BAD_REQUEST.value,
-            detail="continue_from is not supported by this model.",
+            detail=f"{key} is not supported by this model.",
         )
     if not isinstance(source, str) or not source:
         raise HTTPException(
             status_code=HTTPStatus.BAD_REQUEST.value,
-            detail="continue_from must be a video id returned by POST /v1/videos.",
+            detail=f"{key} must be a video id returned by POST /v1/videos.",
         )
     if not await _latent_source_completed(handler, source):
         raise HTTPException(
             status_code=HTTPStatus.BAD_REQUEST.value,
-            detail=f"continue_from video {source!r} is unknown or has not completed.",
+            detail=f"{key} video {source!r} is unknown or has not completed.",
         )
-    return source
 
 
 async def _latent_source_completed(handler: OmniOpenAIServingVideo, source: str) -> bool:
