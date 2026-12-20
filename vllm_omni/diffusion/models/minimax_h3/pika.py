@@ -86,7 +86,7 @@ class PikaSpec:
     def audio_sigmas(self) -> list[float]:
         return pika_sigmas(PIKA_AUDIO_SHIFT)
 
-    def check_request(self, sampling: OmniDiffusionSamplingParams, task: str, *, step_execution: bool = False) -> None:
+    def check_request(self, sampling: OmniDiffusionSamplingParams, task: str) -> None:
         if task != self.task:
             raise ValueError(f"{self.name} {self.task} adapter cannot serve task={task}")
         steps = sampling.num_inference_steps
@@ -95,8 +95,8 @@ class PikaSpec:
                 f"{self.name} requires num_inference_steps={self.denoise_steps} (transformer forwards) or omitted, "
                 f"got {steps}"
             )
-        if step_execution and steps is None:
-            raise ValueError(f"{self.name} step execution requires explicit num_inference_steps={self.denoise_steps}")
+        if sampling.timesteps is not None or sampling.sigmas is not None:
+            raise ValueError(f"{self.name} samples its release knots; remove the request timesteps and sigmas")
         extra = sampling.extra_args or {}
         for key, value in (("flow_shift", PIKA_VIDEO_SHIFT), ("audio_flow_shift", PIKA_AUDIO_SHIFT)):
             raw = extra.get(key, value)
@@ -235,8 +235,6 @@ class PikaNoise(RenoiseNoiseSource):
         self.initial = torch.Generator(device=self.device).manual_seed(self.seed)
         self.renoise = torch.Generator(device=self.device).manual_seed(self.seed + PIKA_RENOISE_SEED_OFFSET)
         self.augmentation = torch.Generator(device=self.device).manual_seed(self.seed + PIKA_AUGMENTATION_SEED_OFFSET)
-        self._renoise_step: int | None = None
-        self._renoise_state: torch.Tensor | None = None
 
     def video(self, generator: torch.Generator, shape: Sequence[int] | None = None) -> torch.Tensor:
         noise = torch.randn(
@@ -273,12 +271,6 @@ class PikaNoise(RenoiseNoiseSource):
     def draw(self, step_index: int, like: Sequence[torch.Tensor | None]) -> tuple[torch.Tensor | None, ...]:
         if len(like) != 2:
             raise ValueError("Pika re-noising expects (video, audio) streams")
-        step_index = int(step_index)
-        if self._renoise_step == step_index and self._renoise_state is not None:
-            self.renoise.set_state(self._renoise_state)
-        else:
-            self._renoise_step = step_index
-            self._renoise_state = self.renoise.get_state()
         out: list[torch.Tensor | None] = []
         for index, reference in enumerate(like):
             if reference is None:

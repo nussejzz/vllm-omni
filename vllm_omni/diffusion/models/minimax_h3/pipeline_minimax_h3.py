@@ -1060,15 +1060,12 @@ class MiniMaxH3Pipeline(
                     "Pika H3 Flex adapters are served as the startup --lora-path of a dedicated server, "
                     "not as request-level LoRAs"
                 )
-            pika_loaded = load_pika_h3_lora(
-                partition=self.partition,
+            lora_model, peft_helper = load_pika_h3_lora(
+                startup,
                 lora_request=lora_request,
-                lora_path=lora_path,
                 dtype=dtype,
                 unsupported_offload_mode=" or ".join(offload_modes) or None,
             )
-            assert pika_loaded is not None
-            lora_model, peft_helper, _ = pika_loaded
             self._pika_lora_id = lora_request.lora_int_id
             return lora_model, peft_helper
         loaded = load_minimax_h3_turbo_lora(
@@ -1281,7 +1278,6 @@ class MiniMaxH3Pipeline(
                 ("VDN", self._vdn),
                 ("Open-H3-Regenerate", self._regenerate),
                 ("a FastH3 weight fusion", self._fasth3),
-                ("a FastH3 checkpoint", self._fasth3_checkpoint),
             )
             if value is not None
         ]
@@ -1293,7 +1289,7 @@ class MiniMaxH3Pipeline(
         if spec is None:
             return None
         try:
-            spec.check_request(sampling, task, step_execution=bool(self.od_config.step_execution))
+            spec.check_request(sampling, task)
         except (TypeError, ValueError) as exc:
             raise OmniClientError(str(exc)) from exc
         return spec

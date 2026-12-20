@@ -22,7 +22,7 @@ from vllm.model_executor.models.utils import WeightsMapper
 
 from vllm_omni.lora.request import LoRARequest
 
-from .pika import PIKA_ALPHA, PIKA_RANK, PikaSpec, read_pika_spec, verify_pika_weights
+from .pika import PIKA_ALPHA, PIKA_RANK, PikaSpec, verify_pika_weights
 
 logger = init_logger(__name__)
 
@@ -477,18 +477,12 @@ def load_minimax_h3_turbo_lora(
 
 
 def load_pika_h3_lora(
+    spec: PikaSpec,
     *,
-    partition: str,
     lora_request: LoRARequest,
-    lora_path: str | Path,
     dtype: torch.dtype,
     unsupported_offload_mode: str | None = None,
-) -> tuple[LoRAModel, PEFTHelper, PikaSpec] | None:
-    spec = read_pika_spec(lora_path)
-    if spec is None:
-        return None
-    if partition != spec.task:
-        raise ValueError(f"Pika {spec.task} requires a dedicated --task-type {spec.task} server, got {partition!r}")
+) -> tuple[LoRAModel, PEFTHelper]:
     if unsupported_offload_mode is not None:
         raise ValueError(f"Pika dynamic LoRA does not support {unsupported_offload_mode}")
     if dtype != torch.bfloat16:
@@ -520,7 +514,7 @@ def load_pika_h3_lora(
         len(lora_model.loras),
         PIKA_RANK,
     )
-    return lora_model, peft_helper, spec
+    return lora_model, peft_helper
 
 
 _NATIVE_LORA_KEY = re.compile(
