@@ -2885,8 +2885,8 @@ def test_keyframe_encode_enters_backend_context(monkeypatch, fail_encode):
     input_image = Image.new("RGB", (32, 32))
 
     @contextmanager
-    def track_context(device):
-        assert device == torch.device("cpu")
+    def track_context(device, *, cudnn_tf32):
+        assert device == torch.device("cpu") and cudnn_tf32 is None
         events.append("enter")
         try:
             yield
