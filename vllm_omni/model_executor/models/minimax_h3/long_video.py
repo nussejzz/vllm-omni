@@ -6,8 +6,11 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 
 from vllm_omni.errors import OmniClientError
-from vllm_omni.model_executor.models.minimax_h3.continuation_request import FRAME_GRID_OFFSET, NEW_FRAME_GROUP
 
+# The hidden overlap sits on the 17n+5 grid, so the new frames after it come in
+# whole 17-frame groups of five latents each.
+NEW_FRAME_GROUP = 17
+FRAME_GRID_OFFSET = 5
 MINIMAX_H3_FPS = 24
 MINIMAX_H3_MIN_OUTPUT_SECONDS = 4.0
 MINIMAX_H3_MAX_OUTPUT_SECONDS = 15.0

@@ -21,7 +21,11 @@ from typing import Any
 import regex as re
 
 from vllm_omni.errors import OmniClientError
-from vllm_omni.model_executor.models.minimax_h3.long_video import resolve_long_video_mode
+from vllm_omni.model_executor.models.minimax_h3.long_video import (
+    FRAME_GRID_OFFSET,
+    NEW_FRAME_GROUP,
+    resolve_long_video_mode,
+)
 
 CONTINUE_FROM = "continue_from"
 CONTINUE_INTO = "continue_into"
@@ -31,10 +35,6 @@ CONTINUATION_PINS = ("none", "video", "all")
 LATENT_CACHE_CLIPS_CONFIG = "latent_cache_clips"
 DEFAULT_LATENT_CACHE_CLIPS = 16
 LATENT_CACHE_DIR_CONFIG = "latent_cache_dir"
-# The hidden overlap sits on the 17n+5 grid, so the new frames after it come in
-# whole 17-frame groups of five latents each.
-NEW_FRAME_GROUP = 17
-FRAME_GRID_OFFSET = 5
 _PERSISTED_KEY = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}")
 
 

@@ -14,16 +14,16 @@ from vllm_omni.model_executor.models.minimax_h3.continuation_request import (
     CONTINUATION_PINS,
     DEFAULT_CONTINUE_OVERLAP_FRAMES,
     DEFAULT_LATENT_CACHE_CLIPS,
-    FRAME_GRID_OFFSET,
     LATENT_CACHE_CLIPS_CONFIG,
-    NEW_FRAME_GROUP,
     latent_cache_dir,
 )
 from vllm_omni.model_executor.models.minimax_h3.long_video import (
+    FRAME_GRID_OFFSET,
     MINIMAX_H3_FPS,
     MINIMAX_H3_MAX_CONTINUATION_SECONDS,
     MINIMAX_H3_MAX_OUTPUT_SECONDS,
     MINIMAX_H3_MIN_OUTPUT_SECONDS,
+    NEW_FRAME_GROUP,
     aligned_frame_limit,
 )
 from vllm_omni.request_capabilities import (
