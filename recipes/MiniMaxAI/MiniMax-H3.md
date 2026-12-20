@@ -1912,8 +1912,10 @@ vllm serve MiniMaxAI/MiniMax-H3 --omni --task-type ref2va --trust-remote-code \
   `audio_mode=lock_source`, `long_video_mode=continuation` and `continue_from` are refused. A request with
   `long_video: true` must also send `long_video_mode: full`.
 - `ref2va/` requires `--task-type ref2va` and encodes references in the diffusion stage, so a separate encoder
-  stage (`vae_encoder: false`) is refused. The `fl2va/` adapter is refused at startup. Leave `--cache-backend` at
-  `none` and do not set `--lora-scale`.
+  stage (`text_encoder: false` or `vae_encoder: false`) is refused. The `fl2va/` adapter is refused at startup.
+  Leave `--cache-backend` at `none` and do not set `--lora-scale`.
+- Image references are resized as the release does: short edge 1024 on canvases whose short edge is at most 544,
+  2048 otherwise, upscaling included, both axes rounded to 32. `reference_resize_mode` is refused.
 - The server sets `torch.backends.cuda.matmul.allow_tf32 = False` and `torch.backends.cudnn.allow_tf32 = True`
   (PyTorch's defaults) for the whole diffusion worker process, and encodes image references with cuDNN TF32
   allowed.

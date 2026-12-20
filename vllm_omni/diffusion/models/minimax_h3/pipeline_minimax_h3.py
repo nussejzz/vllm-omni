@@ -231,6 +231,7 @@ from .pika import (
     PikaSpec,
     describe_pika_sigmas,
     mismatched_base_revision,
+    pika_reference_short_edge,
     read_pika_spec,
 )
 from .quality_policy import MINIMAX_H3_GENERIC_CACHE_KEY, MiniMaxH3QualityPolicy
@@ -1217,10 +1218,10 @@ class MiniMaxH3Pipeline(
             raise ValueError(
                 f"Pika H3 Flex {spec.task} requires --task-type {spec.task}, got partition {self.partition!r}"
             )
-        if not self.load_vae_encoder:
+        if not (self.load_vae_encoder and self.load_text_encoder):
             raise ValueError(
                 "Pika H3 Flex encodes references in the diffusion stage under its numerics policy; "
-                "a separate encoder stage (vae_encoder=false) is not supported"
+                "a separate encoder stage (text_encoder=false or vae_encoder=false) is not supported"
             )
         if (
             modular
@@ -4328,6 +4329,7 @@ class MiniMaxH3Pipeline(
                     raw_prompt,
                     sampling,
                     task=task,
+                    reference_short_edge_for_canvas=pika_reference_short_edge if self._pika_spec is not None else None,
                     prepared_reference_videos=self._extract_prepared_reference_videos(raw_prompt),
                     refine_source_video=refine_source_video,
                 )

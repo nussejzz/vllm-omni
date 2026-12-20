@@ -22,6 +22,7 @@ from vllm_omni.diffusion.models.minimax_h3.pika import (
     PikaNoise,
     PikaSpec,
     mismatched_base_revision,
+    pika_reference_short_edge,
     pika_sigmas,
     read_pika_spec,
 )
@@ -209,6 +210,8 @@ _REJECTED_OVERRIDES = [
     {"extra_args": {"sampler": "renoise"}},
     {"extra_args": {"keep_steps": 2}},
     {"extra_args": {"regenerate": True}},
+    {"extra_args": {"reference_resize_mode": "diffusers"}},
+    {"extra_args": {"reference_resize_mode": "max"}},
     {"quality": "high"},
     {"lora_request": LoRARequest("other", 3, "/unused")},
     {"num_outputs_per_prompt": 2},
@@ -281,6 +284,50 @@ def test_pika_sigma_positions_and_pipeline_request_validation():
     assert base._validate_pika_request(_sampling(num_inference_steps=4), "ref2va") is None
 
 
+@pytest.mark.parametrize(
+    ("height", "width", "short_edge"),
+    [(768, 1344, 2048), (1344, 768, 2048), (640, 1536, 2048), (544, 960, 1024), (480, 832, 1024), (832, 480, 1024)],
+)
+def test_pika_reference_short_edge_follows_the_release_tiers(height, width, short_edge):
+    assert pika_reference_short_edge(height, width) == short_edge
+
+
+@pytest.mark.parametrize(
+    ("pika", "height", "width", "image", "expected"),
+    [
+        (True, 768, 1344, (544, 544), (2048, 2048)),
+        (True, 480, 832, (544, 544), (1024, 1024)),
+        (True, 768, 1344, (1000, 600), (3424, 2048)),
+        (True, 768, 1344, (4096, 2304), (3648, 2048)),
+        (False, 768, 1344, (544, 544), (544, 544)),
+    ],
+)
+def test_pika_sizes_image_references_by_the_release_rule(monkeypatch, pika, height, width, image, expected):
+    from PIL import Image
+
+    pipe = object.__new__(pipeline_module.MiniMaxH3Pipeline)
+    torch.nn.Module.__init__(pipe)
+    pipe.device = torch.device("cpu")
+    pipe._fasth3 = None
+    pipe.supported_tasks = ("ref2va",)
+    pipe.od_config = OmniDiffusionConfig()
+    pipe._pika_spec = _spec() if pika else None
+    prepared = []
+    prepare = pipeline_module.prepare_encoder_inputs
+
+    def capture(*args, **kwargs):
+        prepared.append(prepare(*args, **kwargs))
+        raise RuntimeError("prepared")
+
+    monkeypatch.setattr(pipeline_module, "prepare_encoder_inputs", capture)
+    prompt = {"prompt": "reference", "multi_modal_data": {"image": Image.new("RGB", image)}}
+    sampling = _sampling(height=height, width=width, extra_args={"task": "ref2va"})
+    with pytest.raises(RuntimeError, match="prepared"):
+        pipe._prepare_local_conditioning(prompt, sampling, request_context={})
+    assert prepared[0].images[0].size == expected
+    assert prepared[0].media.images[0].shape == (expected[1], expected[0], 3)
+
+
 def test_pika_long_video_needs_an_explicit_full_mode():
     spec = _spec()
     with pytest.raises(ValueError, match="long_video_mode=full"):
@@ -295,6 +342,7 @@ def _startup_pipe(partition="ref2va", base_schedule=None):
     torch.nn.Module.__init__(pipe)
     pipe.partition = partition
     pipe.load_vae_encoder = True
+    pipe.load_text_encoder = True
     pipe._base_schedule_by_partition = {partition: base_schedule}
     return pipe
 
@@ -352,10 +400,11 @@ def test_pika_refuses_a_separate_encoder_stage_and_the_fl2va_adapter(tmp_path):
     fl2va.mkdir()
     _artifact(ref2va)
     _artifact(fl2va, task="fl2va")
-    split = _startup_pipe()
-    split.load_vae_encoder = False
-    with pytest.raises(ValueError, match="separate encoder stage"):
-        split._resolve_startup_pika(OmniDiffusionConfig(lora_path=str(ref2va)), modular=False)
+    for stage in ("load_vae_encoder", "load_text_encoder"):
+        split = _startup_pipe()
+        setattr(split, stage, False)
+        with pytest.raises(ValueError, match="separate encoder stage"):
+            split._resolve_startup_pika(OmniDiffusionConfig(lora_path=str(ref2va)), modular=False)
     assert PIKA_SERVED_TASKS == frozenset({"ref2va"})
     for partition in ("fl2va", "ref2va"):
         with pytest.raises(ValueError, match="fl2va is not ported"):
