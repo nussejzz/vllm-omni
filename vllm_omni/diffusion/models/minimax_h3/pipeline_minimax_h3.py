@@ -263,6 +263,7 @@ from .vae import (
     MiniMaxH3VideoVAE,
     _load_component_config,
     _VideoVAEPartProxy,
+    resolve_minimax_h3_vae_build_fp32,
     vae_compile_allowed,
 )
 from .vae_mxfp8 import supports_h3_vae_mxfp8_cpu_load
@@ -1984,6 +1985,9 @@ class MiniMaxH3Pipeline(
         self.audio_vae = None
         if self.load_vae_decoder:
             lightvae_decoder_path = resolve_h3_lightvae_decoder_path(od_config.additional_config or {})
+            vae_build_fp32 = resolve_minimax_h3_vae_build_fp32(od_config.additional_config)
+            if vae_build_fp32:
+                logger.info("MiniMax H3 VAE numerics: build_fp32=True")
             video_vae_factory = partial(
                 MiniMaxH3VideoVAE,
                 os.path.join(vae_model_path, "video_vae"),
@@ -2006,6 +2010,7 @@ class MiniMaxH3Pipeline(
                     bool(od_config.enforce_eager),
                     current_omni_platform,
                 ),
+                build_fp32=vae_build_fp32,
             )
             audio_vae_factory = partial(
                 MiniMaxH3AudioVAE,
@@ -2015,6 +2020,7 @@ class MiniMaxH3Pipeline(
                 decode_only=not self.load_vae_encoder,
                 trust_remote_code=od_config.trust_remote_code,
                 additional_config=od_config.additional_config,
+                build_fp32=vae_build_fp32,
             )
             if file_backed:
                 self._file_backed_vae_factories = (video_vae_factory, audio_vae_factory)
