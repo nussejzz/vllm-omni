@@ -12,10 +12,7 @@ driving audio, long-video windows -- addresses the returned frames only; the
 encoder maps it past the hidden overlap and the decoder trims the overlap.
 
 Every DiT rank runs the same forward on identical inputs, so each rank stores
-an identical copy and nothing is broadcast. The cache is per worker process:
-it does not survive a restart and is not shared between data-parallel replicas,
-unless ``latent_cache_dir`` backs it with files that rank 0 writes and every
-rank reads.
+an identical copy and nothing is broadcast.
 """
 
 from __future__ import annotations
@@ -153,7 +150,7 @@ class LatentClipCache:
         try:
             torch.save(state, tmp)
             os.replace(tmp, path)
-        except Exception as exc:
+        except (OSError, RuntimeError) as exc:
             with suppress(OSError):
                 tmp.unlink(missing_ok=True)
             logger.warning("MiniMax H3 could not persist the latents of %r to %s: %s", key, path, exc)
