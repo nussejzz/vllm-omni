@@ -309,8 +309,8 @@ def window_args(
     audio_origin: int = 0,
     pin: str = "none",
     suffix: LatentSuffix | None = None,
+    clock: str = "global",
 ) -> dict[str, Any]:
-    """Denoise arguments for one window: global AV clock, window lengths and any tail guide."""
     frames = window.end - window.start
     if suffix is not None:
         guide = latent_guide_args(
@@ -323,7 +323,7 @@ def window_args(
         "latent_t": _video_t(frames),
         "audio_t": window.audio_end - window.audio_start,
         # Keep fractional RoPE units; audio slice indices alone are rounded.
-        "temporal_offset": window.start * (40.0 / 24.0),
+        "temporal_offset": 0.0 if clock == "window" else window.start * (40.0 / 24.0),
     }
     source = kwargs.get("locked_audio_rows")
     if source is not None:
@@ -353,6 +353,7 @@ def diffuse_continuation(
     timeline_guides: bool = False,
     pin: str = "none",
     suffix: LatentSuffix | None = None,
+    clock: str = "global",
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Denoise fresh windows; retain old latents and append only new suffixes.
 
@@ -402,6 +403,7 @@ def diffuse_continuation(
             audio_origin=_audio_t(origin),
             pin=pin,
             suffix=suffix if index == len(windows) - 1 else None,
+            clock=clock,
         )
         if text_conditioning is not None:
             args["text_embeddings"], args["text_tags"] = text_conditioning[index]
