@@ -600,7 +600,7 @@ def test_renoise_sampler_matches_pika_few_step_sample_bitwise():
     torch.testing.assert_close(state.latents[1], _audio_rows(audio), rtol=0, atol=0)
 
 
-def _pika_loop(model, branch, video, audio, seed):
+def _pika_loop(model, branch, video, audio, seed, pins=None):
     return minimax_h3_denoise_loop(
         model=model,
         positive=branch,
@@ -612,6 +612,7 @@ def _pika_loop(model, branch, video, audio, seed):
         device=torch.device("cpu"),
         sampler=RENOISE_SAMPLER,
         noise_source=_noise(seed),
+        pins=pins,
     )
 
 
@@ -661,21 +662,30 @@ def test_denoise_loop_uses_grid_sigma_x0_and_fresh_noise():
     torch.testing.assert_close(out_audio, rows_a, rtol=0, atol=0)
 
 
-def _pika_state(model, branch, video, audio, seed, request_id):
+def _pika_state(model, branch, video, audio, seed, request_id, pins=None):
     state = _make_state(request_id, model, branch, video, audio, pika_sigmas(12.0), pika_sigmas(3.0), RENOISE_SAMPLER)
     sample = state.extra[pipeline_module._STEP_SAMPLING_STATE]
     sample.history = _noise(seed)
+    state.extra[pipeline_module._STEP_PINS] = pins
     return state
 
 
-def test_pika_step_execution_matches_request_mode_including_interleaving_and_cobatching():
+@pytest.mark.parametrize("pinned", [False, True])
+def test_pika_step_execution_matches_request_mode_including_interleaving_and_cobatching(pinned):
     model = _SegmentMeanModel()
-    expected, solo_states, batch_states = [], [], []
+    expected, solo_states, batch_states, held = [], [], [], []
     for seed in (7, 99):
         branch, video, audio = _make_branch(text_len=9, latent_t=2, latent_h=4, latent_w=6, audio_t=3, seed=seed)
-        expected.append(_pika_loop(model, branch, video, audio, seed))
-        solo_states.append(_pika_state(model, branch, video, audio, seed, f"solo-{seed}"))
-        batch_states.append(_pika_state(model, branch, video, audio, seed, f"batch-{seed}"))
+        generator = torch.Generator().manual_seed(seed)
+        rows = (
+            (torch.tensor([1, 4]), torch.randn(2, video.shape[1], generator=generator)),
+            (torch.tensor([0, 2]), torch.randn(2, audio.shape[1], generator=generator)),
+        )
+        pins = rows if pinned else None
+        held.append(pins)
+        expected.append(_pika_loop(model, branch, video, audio, seed, pins))
+        solo_states.append(_pika_state(model, branch, video, audio, seed, f"solo-{seed}", pins))
+        batch_states.append(_pika_state(model, branch, video, audio, seed, f"batch-{seed}", pins))
     pipe = _step_pipeline(model)
     for _ in range(6):
         for state in reversed(solo_states):
@@ -688,6 +698,15 @@ def test_pika_step_execution_matches_request_mode_including_interleaving_and_cob
             assert state.denoise_completed and state.step_index == 6
             torch.testing.assert_close(state.latents, video, rtol=0, atol=0)
             torch.testing.assert_close(state.extra[pipeline_module._STEP_AUDIO_ROWS], audio, rtol=0, atol=0)
+    for pins, (video, audio) in zip(held, expected, strict=True):
+        if pins is not None:
+            assert torch.equal(video[pins[0][0]], pins[0][1]) and torch.equal(audio[pins[1][0]], pins[1][1])
+
+
+def test_x0_pins_need_the_grid_sigma_sampler():
+    branch, video, audio = _make_branch(text_len=9, latent_t=2, latent_h=4, latent_w=6, audio_t=3, seed=1)
+    with pytest.raises(ValueError, match="grid-sigma x0"):
+        pipeline_module.MiniMaxH3Model(_SegmentMeanModel(), branch, (video, audio), pins=(None, None))
 
 
 def test_pika_request_preparation_uses_release_noise_and_pins_anchors():
@@ -881,13 +900,14 @@ def test_pika_continuation_pins_hold_x0_rows_and_skip_latent_edits(pin_audio):
     torch.testing.assert_close(audio[audio_update], rows_a, rtol=0, atol=0)
 
 
-def test_pika_edit_pins_take_only_binary_restore_masks():
+@pytest.mark.parametrize("restore", [torch.tensor([0.0] * 6 + [0.5] * 6), torch.zeros(12, 1)])
+def test_pika_edit_pins_take_only_binary_restore_masks(restore):
     pipe = _step_pipeline(_SegmentMeanModel())
     pipe._pika_spec = _spec()
     edit = {
         "video_edit_clean_rows": torch.zeros(12, 96),
         "video_edit_mask_rows": torch.ones(12),
-        "video_edit_restore_mask_rows": torch.tensor([0.0] * 6 + [0.5] * 6),
+        "video_edit_restore_mask_rows": restore,
     }
     with pytest.raises(OmniClientError, match="latent editing"):
         _plain_inputs(pipe, **edit)
@@ -942,6 +962,42 @@ def test_pika_chains_continue_from_and_continue_into_under_its_contract():
     assert [call.get("temporal_offset") for call in calls] == [None, 170.0, 340.0, 170.0]
     assert calls[1]["video_edit_clean_rows"] is not None and calls[1]["audio_edit_clean_rows"] is None
     assert [block["frame_index"] for block in calls[3]["guide_blocks"]] == [0, 102]
+
+
+def test_pika_pinned_continue_from_hop_is_the_same_in_request_and_step_execution():
+    from vllm_omni.diffusion.worker.utils import StepRequestState
+
+    from .test_minimax_h3_latent_cache import _clip, _conditioning
+
+    model = _SegmentMeanModel()
+    pipeline, calls = _pika_pipeline()
+    pipeline._latent_clip_cache.put("h0", _clip(124, fill=7.0))
+    extra = {"continue_from": "h0", "continuation_pin": "video"}
+    _run_pika(pipeline, _conditioning("ref2va", 124), {**extra, "latent_cache_key": "h1"})
+    (kwargs,) = calls
+    pipeline.transformer = model
+    pipeline._transformer_for_task = lambda _task: model
+    pipeline._packed_batch_supported = lambda _transformer: True
+    pipeline.od_config.step_execution = True
+    sampling = _sampling(num_inference_steps=6, extra_args={**extra, "latent_cache_key": "h1b"}, seed=7)
+    state = StepRequestState(request_id="step", prompt="prompt", sampling=sampling)
+    pipeline.prepare_encode(state)
+    while not state.denoise_completed:
+        assert pipeline.denoise_step(None, states=[state]) == {"step": None}
+    branch = state.extra[pipeline_module._STEP_BRANCH]
+    (rows, held), audio_pin = state.extra[pipeline_module._STEP_PINS]
+    assert audio_pin is None and rows.numel() and torch.equal(state.latents[branch.update_mask][rows], held)
+    shape = state.extra[pipeline_module._STEP_SHAPE]
+    step_video, step_audio = pipeline._unpack_denoised_rows(
+        branch,
+        state.latents,
+        state.extra[pipeline_module._STEP_AUDIO_ROWS],
+        **{key: shape[key] for key in ("latent_t", "latent_h", "latent_w", "audio_t")},
+    )
+    del pipeline.diffuse
+    pipeline._cache_dit_runtime = None
+    video, audio = pipeline.diffuse(**kwargs)
+    assert torch.equal(step_video, video) and torch.equal(step_audio, audio)
 
 
 @pytest.mark.parametrize(
