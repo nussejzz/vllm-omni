@@ -9,10 +9,13 @@ inside it. Any finished hop can be regenerated in place with `continue_into`.
 
 - `vllm_omni.clients.minimax_h3_long_video` turns a length, a storyboard or a
   reference video into a plan document. It is a pure function of the job and a
-  declared `Geometry` and uses only the standard library.
+  declared `Geometry`. Its own code uses only the standard library, but
+  importing it loads the `vllm_omni` package, so it needs an environment with
+  vLLM-Omni installed.
 - `tools/minimax_h3/long_video.py`, in a vLLM-Omni checkout, is a CLI that
   prints plans, runs them against a server, regenerates single hops and splices
-  the film. It needs `requests`, `numpy`, and `ffmpeg`/`ffprobe` on `PATH`.
+  the film. It runs in the same environment and needs `ffmpeg`/`ffprobe` on
+  `PATH`.
 
 ## Quick start
 
@@ -113,17 +116,18 @@ one. Otherwise they use the built-in MiniMax H3 geometry: 24 FPS; requests on
 the `17n+5` frame grid, at least 4 seconds and at most 362 frames;
 `continue_from` new frames in 17-frame steps; a 22-frame overlap on the `17n+5`
 grid; a 3-frame audio grid (5 audio latents at 40 Hz); chains of at most 300
-seconds; every pin mode, returned overlaps and `continue_into`. A key that the
-block leaves out is unknown and takes its built-in value, except that a
-`support` or `return_overlap` that is omitted or not `supported` counts as
-unsupported, an omitted `continue_into` as `unknown`, and omitted `pin_modes`
-as `none` only. On a server that does not declare `return_overlap` supported
-the plan is concatenated (see [Splicing](#splicing)). A chain is refused when
-the server does not support continuation or the `--pin-head` mode. `regen`
+seconds; every pin mode, returned overlaps and `continue_into`. They stop with
+the error when the server cannot be reached or the request fails with a status
+other than 404. A key that the block leaves out, sets to `null` or declares
+`unknown` takes its built-in value; only `unsupported` or a declared
+`pin_modes` list narrows the plan, and an omitted `continue_into` is recorded
+as `unknown`. On a server that declares `return_overlap` unsupported the plan
+is concatenated (see [Splicing](#splicing)). A chain is refused when the server
+declares continuation unsupported or does not list the `--pin-head` mode. `regen`
 refuses a hop that has a next hop only when the server declares `continue_into`
 `unsupported`. When it is `unknown`, `regen` sends it, and if the server
-refuses it, the hop fails with the server's message and a hint to use
-`--onward`.
+refuses the request (a 4xx status), the hop fails with the server's message and
+a hint to use `--onward`.
 
 ## Legal windows
 
@@ -241,10 +245,17 @@ that tail overlap, and both of its ends are spliced at the same connect point
 as before. Hops k-1 and k+1 are not regenerated. A hop keeps its window:
 `--window` with another length is refused, because it would move every later
 hop of the shot; plan the film again instead. The server must still hold the
-neighbours' latents, in its LRU or in `latent_cache_dir`. The server refuses
-`continue_into` together with `keep_steps`, `latent_refine`, `regenerate` or
-`audio_mode=lock_source`, so a run that passes them in `--extra-params` cannot
-regenerate a hop in place.
+neighbours' latents, in its LRU or in `latent_cache_dir`; a film with more hops
+than `latent_cache_clips` has evicted its first hops from the LRU by the time it
+ends. The server refuses `continue_into` together with `keep_steps`,
+`latent_refine`, `regenerate` or `audio_mode=lock_source`, so a run that passes
+them in `--extra-params` cannot regenerate a hop in place. Its tail guide also
+needs uncached denoising and weights that take timeline guides: the server
+refuses it with `quality=high`, on a `--cache-backend cache_dit` server without
+`quality` (run with `--field quality=lossless`), with another cache backend, on
+FastH3 V2 and FastH3 Preview weights, and with an active LoRA under
+`--lora-application startup-merge`. Plain `continue_from` hops still run there,
+so use `--onward`.
 
 `regen --hop k --onward` regenerates hop k and every later hop of its shot as
 ordinary continuations, without `continue_into`. Use it when the server refuses
@@ -264,11 +275,9 @@ With `continue_return_overlap`, every clip of a shot starts at its window start:
 The audio is cut at the same frames with a 15 ms crossfade. With
 `--pin-head video` or `all` the cut lies in the held video frames of the
 overlap. A window's last overlap audio latent runs past the overlap's final
-frame. With `--pin-head all` the server resamples it. With `video` and `none`
-the continued clip keeps the previous hop's copy of that partial latent, 22
-frames into its window and after the cut, where it can decode as a short audio
-dropout in the film. Shots are joined with a 15 ms crossfade, and the film is
-encoded once.
+frame, and the server samples it again with every `--pin-head` mode, so the
+continued clip does not keep the previous hop's copy of that partial latent.
+Shots are joined with a 15 ms crossfade, and the film is encoded once.
 
 With `--no-return-overlap`, or when the server declares `return_overlap`
 unsupported, a continued clip starts at its first new frame and the clips

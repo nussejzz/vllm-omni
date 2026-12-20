@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import dataclasses
 import math
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
 PLAN_VERSION = 1
@@ -60,18 +61,19 @@ class Geometry:
             raise ValueError(f"overlap_frames={overlap} leaves no legal window")
 
     @classmethod
-    def from_capabilities(cls, block: dict) -> Geometry:
+    def from_capabilities(cls, block: Mapping[str, object]) -> Geometry:
         declared = {name: block.get(key) for key, name in CAPABILITY_KEYS.items()}
         for key, prefix in CAPABILITY_GRIDS.items():
             grid = block.get(key)
             if isinstance(grid, dict):
                 declared |= {f"{prefix}_{part}": grid.get(part) for part in ("step", "offset")}
+        pin_modes = block.get("pin_modes")
         return cls(
             **{name: type(getattr(cls, name))(value) for name, value in declared.items() if value is not None},
-            continue_from=block.get("support") == "supported",
-            pin_modes=tuple(block.get("pin_modes") or ("none",)),
-            return_overlap=block.get("return_overlap") == "supported",
-            continue_into=block["continue_into"] if block.get("continue_into") in SUPPORT else "unknown",
+            continue_from=block.get("support") != "unsupported",
+            pin_modes=tuple(pin_modes) if isinstance(pin_modes, (list, tuple)) else PINS,
+            return_overlap=block.get("return_overlap") != "unsupported",
+            continue_into=str(block["continue_into"]) if block.get("continue_into") in SUPPORT else "unknown",
         )
 
     @property
@@ -146,7 +148,7 @@ def _choice(name: str, value: str, choices: tuple[str, ...]) -> None:
         raise ValueError(f"{name} must be one of {', '.join(choices)}, got {value!r}")
 
 
-def _clean_cuts(cuts, frames: int, min_gap: int, warnings: list[str]) -> list[int]:
+def _clean_cuts(cuts: Sequence[int], frames: int, min_gap: int, warnings: list[str]) -> list[int]:
     kept: list[int] = []
     for cut in sorted({int(c) for c in cuts}):
         if cut - (kept[-1] if kept else 0) < min_gap or frames - cut < min_gap:
@@ -203,7 +205,7 @@ def plan(
     *,
     prompt: str = "",
     segments: list[dict] | None = None,
-    cuts=(),
+    cuts: Sequence[int] = (),
     reference_frames: int | None = None,
     task: str | None = None,
     split: str = "auto",
@@ -383,7 +385,7 @@ def reference_span(plan: dict, index: int, source_frames: int) -> tuple[int, int
 def hop_request(
     plan: dict,
     index: int,
-    video_ids=(),
+    video_ids: Sequence[str | None] = (),
     *,
     reroll: int = 0,
     prompt: str | None = None,
