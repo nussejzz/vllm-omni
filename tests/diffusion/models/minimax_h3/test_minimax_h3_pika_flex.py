@@ -12,11 +12,12 @@ import torch.distributed as dist
 import torch.multiprocessing as mp
 from safetensors.torch import save_file
 
-from vllm_omni.diffusion.data import OmniDiffusionConfig
+from vllm_omni.diffusion.data import DiffusionParallelConfig, OmniDiffusionConfig
 from vllm_omni.diffusion.models.minimax_h3 import lora as lora_module
 from vllm_omni.diffusion.models.minimax_h3 import pipeline_minimax_h3 as pipeline_module
 from vllm_omni.diffusion.models.minimax_h3.denoise_loop import minimax_h3_denoise_loop
 from vllm_omni.diffusion.models.minimax_h3.lora import load_pika_h3_lora
+from vllm_omni.diffusion.models.minimax_h3.minimax_h3_transformer import MiniMaxH3DiTArchConfig
 from vllm_omni.diffusion.models.minimax_h3.pika import (
     PIKA_BASE_REVISION,
     PIKA_KNOTS,
@@ -514,6 +515,64 @@ def test_pika_unreadable_manifest_next_to_an_adapter_is_an_error(tmp_path):
     assert read_pika_spec(tmp_path) is None
 
 
+@pytest.fixture
+def _restore_tf32():
+    previous = (torch.backends.cuda.matmul.allow_tf32, torch.backends.cudnn.allow_tf32)
+    yield
+    torch.backends.cuda.matmul.allow_tf32, torch.backends.cudnn.allow_tf32 = previous
+
+
+def _ref2va_config(tmp_path, mocker, lora_path):
+    model_path = tmp_path / "Ref2VA"
+    (model_path / "transformer").mkdir(parents=True)
+    (model_path / "model_index.json").write_text(
+        json.dumps({"_minimax_h3": {"partition": "ref2va", "tasks": ["ref2va"]}})
+    )
+    (model_path / "transformer" / "config.json").write_text("{}")
+    mocker.patch.object(pipeline_module, "get_local_device", return_value=torch.device("cpu"))
+    dit = torch.nn.Module()
+    dit.arch = MiniMaxH3DiTArchConfig()
+    mocker.patch.object(pipeline_module, "MiniMaxH3DiTModel", return_value=dit)
+    mocker.patch.object(pipeline_module, "MiniMaxH3Qwen3VLEncoder", return_value=torch.nn.Module())
+    video_vae = mocker.patch.object(pipeline_module, "MiniMaxH3VideoVAE", return_value=torch.nn.Module())
+    mocker.patch.object(pipeline_module, "MiniMaxH3AudioVAE", return_value=torch.nn.Module())
+    mocker.patch.object(pipeline_module.Qwen2TokenizerFast, "from_pretrained")
+    mocker.patch.object(pipeline_module.Qwen3VLProcessor, "from_pretrained")
+    config = OmniDiffusionConfig(
+        model=str(model_path),
+        task_type="ref2va",
+        lora_path=lora_path,
+        parallel_config=DiffusionParallelConfig(cfg_parallel_size=1, text_encoder_tp_size=1),
+    )
+    return config, video_vae
+
+
+@pytest.mark.parametrize("pika", [True, False])
+def test_pika_server_builds_the_video_vae_with_cudnn_tf32_image_encodes(tmp_path, mocker, _restore_tf32, pika):
+    adapter = tmp_path / "ref2va"
+    adapter.mkdir()
+    _artifact(adapter)
+    config, video_vae = _ref2va_config(tmp_path, mocker, str(adapter) if pika else None)
+    pipeline = pipeline_module.MiniMaxH3Pipeline(od_config=config)
+    assert (pipeline._pika_spec is not None) is pika
+    video_vae.assert_called_once()
+    assert video_vae.call_args.kwargs["keyframe_encode_cudnn_tf32"] is (True if pika else None)
+
+
+@pytest.mark.parametrize("consumer", ["regenerate", "fasth3"])
+def test_pika_server_refuses_another_lora_path_consumer_at_startup(tmp_path, mocker, _restore_tf32, consumer):
+    adapter = tmp_path / "ref2va"
+    adapter.mkdir()
+    _artifact(adapter)
+    config, _ = _ref2va_config(tmp_path, mocker, str(adapter))
+    if consumer == "regenerate":
+        mocker.patch.object(pipeline_module.MiniMaxH3Pipeline, "_load_refinement_adapter", return_value=mocker.Mock())
+    else:
+        mocker.patch.object(pipeline_module, "resolve_fasth3_fusion", return_value=mocker.Mock())
+    with pytest.raises(ValueError, match="cannot be combined"):
+        pipeline_module.MiniMaxH3Pipeline(od_config=config)
+
+
 @pytest.mark.parametrize("attribute", ["_vdn", "_regenerate", "_fasth3"])
 def test_pika_server_mode_is_exclusive_with_other_lora_path_consumers(attribute):
     pipe = _startup_pipe()
@@ -744,7 +803,11 @@ def test_pika_step_execution_matches_request_mode_including_interleaving_and_cob
             torch.testing.assert_close(state.extra[pipeline_module._STEP_AUDIO_ROWS], audio, rtol=0, atol=0)
 
 
-def test_pika_request_preparation_uses_release_noise_and_pins_anchors():
+def test_pika_request_preparation_uses_release_noise_and_pins_anchors(monkeypatch):
+    checked = []
+    monkeypatch.setattr(
+        pipeline_module, "_check_replicated_across_dit_ranks", lambda *rows, what: checked.append((rows, what))
+    )
     model = _SegmentMeanModel()
     pipe = _step_pipeline(model)
     spec = _spec()
@@ -777,6 +840,9 @@ def test_pika_request_preparation_uses_release_noise_and_pins_anchors():
     initial_video, initial_audio = expected.initial_rows()
     torch.testing.assert_close(inputs["video_rows"][branch.update_mask], initial_video, rtol=0, atol=0)
     torch.testing.assert_close(inputs["audio_rows"], initial_audio, rtol=0, atol=0)
+    assert [what for _, what in checked] == ["Pika H3 Flex initial noise"]
+    for checked_rows, expected_rows in zip(checked[0][0], (initial_video, initial_audio), strict=True):
+        torch.testing.assert_close(checked_rows, expected_rows, rtol=0, atol=0)
     anchor = expected.visual_anchor(clean, [(1, 4, 6)])
     torch.testing.assert_close(inputs["cond_anchor"], anchor, rtol=0, atol=0)
     assert inputs["sigmas_video"] == pika_sigmas(12.0)
@@ -800,7 +866,9 @@ def test_pika_request_preparation_uses_release_noise_and_pins_anchors():
         torch.testing.assert_close(call["video_rows"][~branch.update_mask], anchor, rtol=0, atol=0)
 
 
-def test_base_build_inputs_unchanged_without_pika():
+def test_base_build_inputs_unchanged_without_pika(monkeypatch):
+    checked = []
+    monkeypatch.setattr(pipeline_module, "_check_replicated_across_dit_ranks", lambda *rows, what: checked.append(what))
     model = _SegmentMeanModel()
     pipe = _step_pipeline(model)
     inputs = pipe._build_denoise_inputs(
@@ -823,6 +891,7 @@ def test_base_build_inputs_unchanged_without_pika():
         ref_audio_t=None,
     )
     assert inputs["noise_source"] is None and inputs["sampler"] == "euler"
+    assert checked == []
     video, audio = pipe._initial_noise(seed=5, latent_t=2, latent_h=4, latent_w=6, audio_t=3)
     torch.testing.assert_close(inputs["video_rows"], video, rtol=0, atol=0)
     torch.testing.assert_close(inputs["audio_rows"], audio, rtol=0, atol=0)
