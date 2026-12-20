@@ -169,9 +169,13 @@ def find_continuation(capabilities: dict) -> dict | None:
 def server_geometry(base_url: str) -> planner.Geometry:
     try:
         response = requests.get(f"{base_url}/v1/omni/capabilities", timeout=30)
-        block = find_continuation(response.json()) if response.ok else None
-    except (requests.RequestException, ValueError):
-        block = None
+    except requests.RequestException as exc:
+        raise RuntimeError(f"cannot read {base_url}/v1/omni/capabilities: {exc}") from None
+    block = None
+    if response.status_code != 404:
+        if not response.ok:
+            raise RuntimeError(f"GET /v1/omni/capabilities returned {response.status_code}: {response.text}")
+        block = find_continuation(response.json())
     if block is None:
         print("no declared continuation geometry: using the built-in MiniMax H3 geometry", file=sys.stderr)
         return planner.Geometry()
@@ -207,10 +211,13 @@ def wait(base_url: str, video_id: str, poll_seconds: float, timeout: float) -> N
             error = job.get("error") or {}
             raise RuntimeError(f"{video_id} failed ({error.get('code')}): {error.get('message')}")
         response.raise_for_status()
-        if job["status"] == "completed":
+        status = job.get("status")
+        if status == "completed":
             return
+        if status not in ("queued", "in_progress"):
+            raise RuntimeError(f"{video_id} has an unknown status: {status!r}")
         if time.monotonic() > deadline:
-            raise TimeoutError(f"{video_id} is still {job['status']} after {timeout:g} s")
+            raise TimeoutError(f"{video_id} is still {status} after {timeout:g} s")
         time.sleep(poll_seconds)
 
 
@@ -226,7 +233,7 @@ def generate(
     out_dir: Path,
     manifest: dict,
     index: int,
-    args,
+    args: argparse.Namespace,
     *,
     reroll: int,
     prompt: str | None,
@@ -286,7 +293,7 @@ def generate(
     return {"video_id": video_id, "file": name, "reroll": reroll, "prompt": body["prompt"]}
 
 
-def job_task(args) -> str:
+def job_task(args: argparse.Namespace) -> str:
     if args.task:
         return args.task
     if args.reference_video:
@@ -302,7 +309,8 @@ def check_first_frame(plan: dict, request: dict) -> None:
         raise ValueError("an FL2VA plan of several hops takes one first-frame image; later hops continue as T2VA")
 
 
-def planner_inputs(args, work: Path, fps: int) -> tuple[dict, Path | None]:
+def make_plan(args: argparse.Namespace, work: Path, geometry: planner.Geometry) -> tuple[dict, Path | None, int | None]:
+    fps = geometry.fps
     reference = None
     reference_frames = None
     if args.reference_video:
@@ -325,8 +333,8 @@ def planner_inputs(args, work: Path, fps: int) -> tuple[dict, Path | None]:
             raise ValueError("--detect-cuts needs --reference-video")
         cuts += detect_cuts(reference, fps, args.cut_threshold)
     prompt = Path(args.prompt_file).read_text() if args.prompt_file else args.prompt or ""
-    kwargs = dict(
-        frames=frames,
+    plan = planner.plan(
+        frames,
         prompt=prompt,
         segments=segments,
         cuts=cuts,
@@ -344,15 +352,16 @@ def planner_inputs(args, work: Path, fps: int) -> tuple[dict, Path | None]:
         seed=args.seed,
         seed_stride=args.seed_stride,
         opening=args.opening or "",
+        geometry=geometry,
     )
-    return kwargs, reference
+    return plan, reference, reference_frames
 
 
 def aspect_ratio(width: int, height: int) -> str:
     return min(ASPECT_RATIOS, key=lambda name: abs(math.log(width / height / ASPECT_RATIOS[name])))
 
 
-def request_template(args) -> dict:
+def request_template(args: argparse.Namespace) -> dict:
     extra = json.loads(args.extra_params) if args.extra_params else {}
     if not isinstance(extra, dict):
         raise ValueError("--extra-params must be a JSON object")
@@ -377,14 +386,14 @@ def request_template(args) -> dict:
     return {"fields": fields, "extra_params": extra, "images": [str(Path(image).resolve()) for image in args.image]}
 
 
-def cmd_plan(args) -> None:
+def cmd_plan(args: argparse.Namespace) -> None:
     geometry = server_geometry(args.base_url.rstrip("/")) if args.base_url else planner.Geometry()
     with tempfile.TemporaryDirectory() as work:
-        kwargs, _ = planner_inputs(args, Path(work), geometry.fps)
-    print(json.dumps(planner.plan(**kwargs, geometry=geometry), indent=1))
+        plan = make_plan(args, Path(work), geometry)[0]
+    print(json.dumps(plan, indent=1))
 
 
-def cmd_run(args) -> None:
+def cmd_run(args: argparse.Namespace) -> None:
     out_dir = Path(args.out_dir)
     if args.resume:
         manifest = load_manifest(out_dir)
@@ -395,13 +404,12 @@ def cmd_run(args) -> None:
         base_url = args.base_url.rstrip("/")
         geometry = server_geometry(base_url)
         out_dir.mkdir(parents=True, exist_ok=True)
-        kwargs, reference = planner_inputs(args, out_dir, geometry.fps)
-        plan = planner.plan(**kwargs, geometry=geometry)
+        plan, reference, reference_frames = make_plan(args, out_dir, geometry)
         check_first_frame(plan, request)
         for warning in plan["warnings"]:
             print(f"warning: {warning}", file=sys.stderr)
         request["reference"] = reference.name if reference else None
-        request["reference_frames"] = kwargs["reference_frames"]
+        request["reference_frames"] = reference_frames
         manifest = {
             "base_url": base_url,
             "geometry": dataclasses.asdict(geometry),
@@ -418,7 +426,7 @@ def cmd_run(args) -> None:
     print(splice(out_dir))
 
 
-def cmd_regen(args) -> None:
+def cmd_regen(args: argparse.Namespace) -> None:
     out_dir = Path(args.out_dir)
     manifest = load_manifest(out_dir)
     hops = manifest["plan"]["hops"]
@@ -445,7 +453,7 @@ def cmd_regen(args) -> None:
         print(splice(out_dir))
 
 
-def cmd_splice(args) -> None:
+def cmd_splice(args: argparse.Namespace) -> None:
     print(splice(Path(args.out_dir)))
 
 

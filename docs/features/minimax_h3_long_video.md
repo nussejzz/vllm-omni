@@ -113,13 +113,14 @@ one. Otherwise they use the built-in MiniMax H3 geometry: 24 FPS; requests on
 the `17n+5` frame grid, at least 4 seconds and at most 362 frames;
 `continue_from` new frames in 17-frame steps; a 22-frame overlap on the `17n+5`
 grid; a 3-frame audio grid (5 audio latents at 40 Hz); chains of at most 300
-seconds; every pin mode, returned overlaps and `continue_into`. A key that the
-block leaves out is unknown and takes its built-in value, except that a
-`support` or `return_overlap` that is omitted or not `supported` counts as
-unsupported, an omitted `continue_into` as `unknown`, and omitted `pin_modes`
-as `none` only. On a server that does not declare `return_overlap` supported
-the plan is concatenated (see [Splicing](#splicing)). A chain is refused when
-the server does not support continuation or the `--pin-head` mode. `regen`
+seconds; every pin mode, returned overlaps and `continue_into`. They stop with
+the error when the server cannot be reached or the request fails with a status
+other than 404. A key that the block leaves out, sets to `null` or declares
+`unknown` takes its built-in value; only `unsupported` or a declared
+`pin_modes` list narrows the plan, and an omitted `continue_into` is recorded
+as `unknown`. On a server that declares `return_overlap` unsupported the plan
+is concatenated (see [Splicing](#splicing)). A chain is refused when the server
+declares continuation unsupported or does not list the `--pin-head` mode. `regen`
 refuses a hop that has a next hop only when the server declares `continue_into`
 `unsupported`. When it is `unknown`, `regen` sends it, and if the server
 refuses it, the hop fails with the server's message and a hint to use

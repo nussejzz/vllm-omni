@@ -1,15 +1,16 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
+import argparse
 import dataclasses
 import json
 import shlex
 import shutil
 from pathlib import Path
-from types import SimpleNamespace
 
 import numpy as np
 import pytest
+import requests
 import torch
 from PIL import Image
 
@@ -85,9 +86,27 @@ def server_canvas(fields, extra, canvases):
     return canvas
 
 
+def http_response(status, body, url="http://server"):
+    response = requests.Response()
+    response.status_code, response.url = status, url
+    response._content = (body if isinstance(body, str) else json.dumps(body)).encode()
+    return response
+
+
+NO_CAPABILITIES = http_response(404, {"detail": "Not Found"})
+
+
+@dataclasses.dataclass
+class FakeServer:
+    posts: list = dataclasses.field(default_factory=list)
+    frames: dict = dataclasses.field(default_factory=dict)
+    canvases: dict = dataclasses.field(default_factory=dict)
+    trims: bool = False
+
+
 @pytest.fixture
 def server(client, monkeypatch):
-    state = SimpleNamespace(posts=[], frames={}, canvases={}, trims=False)
+    state = FakeServer()
 
     def post(url, files, timeout):
         fields = {name: part[1] for name, part in files if part[0] is None}
@@ -98,7 +117,7 @@ def server(client, monkeypatch):
         state.frames[video_id] = int(fields["num_frames"]) + (extra["continue_overlap_frames"] if returned else 0)
         uploads = [(name, part[0], part[1].read(), part[2]) for name, part in files if part[0] is not None]
         state.posts.append({"url": url, "fields": fields, "extra_params": extra, "uploads": uploads})
-        return SimpleNamespace(status_code=200, json=lambda: {"id": video_id})
+        return http_response(200, {"id": video_id})
 
     monkeypatch.setattr(client.requests, "post", post)
     monkeypatch.setattr(client, "wait", lambda *args: None)
@@ -220,7 +239,7 @@ def test_geometry_from_capabilities(lv):
     assert lv.Geometry.from_capabilities(H3_CONTINUATION) == lv.Geometry()
     longer = lv.Geometry.from_capabilities({**H3_CONTINUATION, "default_overlap_frames": 39})
     assert longer == lv.Geometry(overlap_frames=39)
-    trimmed = lv.Geometry.from_capabilities({**H3_CONTINUATION, "return_overlap": "unknown"})
+    trimmed = lv.Geometry.from_capabilities({**H3_CONTINUATION, "return_overlap": "unsupported"})
     assert not trimmed.return_overlap
     plan = lv.plan(500, prompt="p", geometry=trimmed)
     assert plan["job"]["connect_point"] is None
@@ -231,8 +250,11 @@ def test_geometry_from_capabilities(lv):
 
 
 def test_geometry_from_a_partial_block(lv):
-    unknown = lv.Geometry(continue_from=False, pin_modes=("none",), return_overlap=False, continue_into="unknown")
+    unknown = lv.Geometry(continue_into="unknown")
     assert lv.Geometry.from_capabilities({}) == unknown
+    undeclared = {"support": "unknown", "pin_modes": None, "return_overlap": "unknown", "continue_into": "unknown"}
+    assert lv.Geometry.from_capabilities(undeclared) == unknown
+    assert lv.plan(500, prompt="p", geometry=unknown) == lv.plan(500, prompt="p")
     partial = {
         "support": "supported",
         "fps": 24.0,
@@ -241,7 +263,7 @@ def test_geometry_from_a_partial_block(lv):
         "max_frames": None,
     }
     geometry = lv.Geometry.from_capabilities(partial)
-    assert geometry == dataclasses.replace(unknown, continue_from=True)
+    assert geometry == unknown
     assert windows(lv.plan(500, prompt="p", pin_head="none", geometry=geometry)) == [277, 277]
     assert lv.Geometry.from_capabilities({"default_overlap_frames": 39}).legal_windows() == [141, 192, 243, 294, 345]
     with pytest.raises(ValueError, match="overlap_frames must be on the 17n\\+5 grid, got 30"):
@@ -608,7 +630,7 @@ def test_film_audio_tiles_concatenated_clips_and_crossfades_cuts(lv, client, mon
 
 
 def test_request_template(client):
-    args = SimpleNamespace(
+    args = argparse.Namespace(
         extra_params='{"sampler": "euler"}', task="ref2va", field=["flow_shift=12"], size="1344x768", image=[]
     )
     assert client.request_template(args) == {
@@ -650,7 +672,7 @@ def test_client_tables_match_the_server(lv, client):
 )
 def test_size_sends_an_aspect_ratio_for_t2va_and_fl2va(client, task, size, field, extra_params, expected):
     request = client.request_template(
-        SimpleNamespace(extra_params=extra_params, task=task, field=field, size=size, image=[])
+        argparse.Namespace(extra_params=extra_params, task=task, field=field, size=size, image=[])
     )
     assert request["fields"].get("aspect_ratio") == expected
     if size:
@@ -664,7 +686,7 @@ def test_generate_sends_one_request_per_hop(lv, client, server, tmp_path):
     image = tmp_path / "character.png"
     image.write_bytes(b"png")
     manifest = job_manifest(lv, plan, {"task": "ref2va"}, [str(image)])
-    args = SimpleNamespace(poll_seconds=0, timeout=1)
+    args = argparse.Namespace(poll_seconds=0, timeout=1)
     for index in range(2):
         manifest["hops"][index] = client.generate(
             tmp_path, manifest, index, args, reroll=0, prompt=None, regenerate=False
@@ -701,7 +723,7 @@ def test_unknown_continue_into_is_tried_and_a_refusal_suggests_onward(lv, client
     plan = lv.plan(500, prompt="p", task="ref2va")
     manifest = job_manifest(lv, plan, {"task": "ref2va"})
     manifest["geometry"]["continue_into"] = "unknown"
-    args = SimpleNamespace(poll_seconds=0, timeout=1)
+    args = argparse.Namespace(poll_seconds=0, timeout=1)
     for index in range(2):
         manifest["hops"][index] = client.generate(
             tmp_path, manifest, index, args, reroll=0, prompt=None, regenerate=False
@@ -724,13 +746,15 @@ def test_unknown_continue_into_is_tried_and_a_refusal_suggests_onward(lv, client
 def test_fl2va_sends_the_first_frame_with_the_first_hop_only(lv, client, server, tmp_path):
     image = tmp_path / "first.png"
     image.write_bytes(b"png")
-    args = SimpleNamespace(extra_params=None, task=None, reference_video=None, field=[], size=None, image=[str(image)])
+    args = argparse.Namespace(
+        extra_params=None, task=None, reference_video=None, field=[], size=None, image=[str(image)]
+    )
     request = client.request_template(args)
     assert request["extra_params"] == {"task": "fl2va", "video_codec_options": client.LOSSLESS_CLIPS}
     plan = lv.plan(480, prompt="p", task=client.job_task(args))
     assert windows(plan) == [175, 175, 175]
     manifest = job_manifest(lv, plan, request["extra_params"], request["images"])
-    run = SimpleNamespace(poll_seconds=0, timeout=1)
+    run = argparse.Namespace(poll_seconds=0, timeout=1)
     for index in range(3):
         manifest["hops"][index] = client.generate(
             tmp_path, manifest, index, run, reroll=0, prompt=None, regenerate=False
@@ -754,7 +778,7 @@ def test_fl2va_sends_the_first_frame_with_the_first_hop_only(lv, client, server,
         lv.plan(300, prompt="p", task="fl2va"), {"images": [str(image)] * 2, "extra_params": {"task": "fl2va"}}
     )
     tasks = [
-        client.job_task(SimpleNamespace(task=task, reference_video=video, image=images))
+        client.job_task(argparse.Namespace(task=task, reference_video=video, image=images))
         for task, video, images in (
             (None, "ref.mp4", ["a.png"]),
             (None, None, ["a.png"]),
@@ -766,7 +790,7 @@ def test_fl2va_sends_the_first_frame_with_the_first_hop_only(lv, client, server,
 
 
 def test_run_resume_and_regenerate(lv, client, server, monkeypatch, tmp_path):
-    monkeypatch.setattr(client.requests, "get", lambda url, timeout: SimpleNamespace(ok=False, json=dict))
+    monkeypatch.setattr(client.requests, "get", lambda url, timeout: NO_CAPABILITIES)
     monkeypatch.setattr(client, "splice", lambda out_dir: out_dir / "film.mp4")
     out = tmp_path / "job"
     flags = "--base-url http://server --frames 640 --prompt p --size 1344x768".split()
@@ -812,7 +836,7 @@ def test_run_resume_and_regenerate(lv, client, server, monkeypatch, tmp_path):
 
 
 def test_guide_commands_run_as_written(client, server, monkeypatch, tmp_path):
-    monkeypatch.setattr(client.requests, "get", lambda url, timeout: SimpleNamespace(ok=False, json=dict))
+    monkeypatch.setattr(client.requests, "get", lambda url, timeout: NO_CAPABILITIES)
     monkeypatch.setattr(client, "splice", lambda out_dir: out_dir / "film.mp4")
     monkeypatch.chdir(tmp_path)
     guide = GUIDE.read_text()
@@ -830,7 +854,7 @@ def test_guide_commands_run_as_written(client, server, monkeypatch, tmp_path):
 
 
 def test_every_ref2va_hop_sends_the_size(client, server, monkeypatch, tmp_path):
-    monkeypatch.setattr(client.requests, "get", lambda url, timeout: SimpleNamespace(ok=False, json=dict))
+    monkeypatch.setattr(client.requests, "get", lambda url, timeout: NO_CAPABILITIES)
     monkeypatch.setattr(client, "splice", lambda out_dir: out_dir / "film.mp4")
     image = tmp_path / "character.png"
     image.write_bytes(b"png")
@@ -941,10 +965,11 @@ def test_server_geometry(lv, client, monkeypatch):
     route = {"path": "/v1/videos", "request": {"continuation": features}}
     partial = {"models": [{"operations": {"video_generation": {"profiles": [{"routes": [route]}]}}}]}
     responses = {
-        "declared": SimpleNamespace(ok=True, json=lambda: declared),
-        "undeclared": SimpleNamespace(ok=True, json=lambda: undeclared),
-        "partial": SimpleNamespace(ok=True, json=lambda: partial),
-        "missing": SimpleNamespace(ok=False, json=lambda: {}),
+        "declared": http_response(200, declared),
+        "undeclared": http_response(200, undeclared),
+        "partial": http_response(200, partial),
+        "missing": NO_CAPABILITIES,
+        "failing": http_response(500, "Internal Server Error"),
     }
     monkeypatch.setattr(client.requests, "get", lambda url, timeout: responses[url.split("/")[2]])
     unpinned = lv.Geometry(pin_modes=("none",), return_overlap=False, continue_into="unsupported")
@@ -952,22 +977,25 @@ def test_server_geometry(lv, client, monkeypatch):
     assert client.server_geometry("http://undeclared") == lv.Geometry()
     assert client.server_geometry("http://partial") == lv.Geometry()
     assert client.server_geometry("http://missing") == lv.Geometry()
+    with pytest.raises(RuntimeError, match="^GET /v1/omni/capabilities returned 500: Internal Server Error$"):
+        client.server_geometry("http://failing")
 
     def refuse(url, timeout):
-        raise client.requests.ConnectionError(url)
+        raise client.requests.ConnectionError("connection refused")
 
     monkeypatch.setattr(client.requests, "get", refuse)
-    assert client.server_geometry("http://down") == lv.Geometry()
+    with pytest.raises(RuntimeError, match="^cannot read http://down/v1/omni/capabilities: connection refused$"):
+        client.server_geometry("http://down")
+    with pytest.raises(SystemExit, match="^error: cannot read http://down/v1/omni/capabilities: connection refused$"):
+        client.main(["plan", "--base-url", "http://down", "--duration", "8", "--prompt", "p"])
 
 
 def test_wait_reports_the_server_error(client, monkeypatch, tmp_path):
     def reply(status, body):
-        response = client.requests.Response()
-        response.status_code, response._content, response.url = status, body.encode(), "http://server/v1/videos/v1"
-        return response
+        return http_response(status, body, "http://server/v1/videos/v1")
 
     def get(url, timeout):
-        return replies.pop(0) if "/v1/videos/" in url else SimpleNamespace(ok=False, json=dict)
+        return replies.pop(0) if "/v1/videos/" in url else NO_CAPABILITIES
 
     error = {"code": 400, "message": "t2va requires an explicit aspect_ratio"}
     replies = [reply(200, '{"status": "in_progress"}'), reply(400, json.dumps({"status": "failed", "error": error}))]
@@ -978,6 +1006,9 @@ def test_wait_reports_the_server_error(client, monkeypatch, tmp_path):
         replies.append(reply(status, body))
         with pytest.raises(client.requests.HTTPError, match=f"{status} "):
             client.wait("http://server", "v1", 0, 60)
+    replies.append(reply(200, '{"id": "v1"}'))
+    with pytest.raises(RuntimeError, match="^v1 has an unknown status: None$"):
+        client.wait("http://server", "v1", 0, 60)
     replies.append(reply(200, '{"status": "completed"}'))
     client.wait("http://server", "v1", 0, 60)
     replies.append(reply(400, json.dumps({"status": "failed", "error": error})))
