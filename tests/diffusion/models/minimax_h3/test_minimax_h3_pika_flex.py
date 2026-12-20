@@ -28,6 +28,7 @@ from vllm_omni.diffusion.models.minimax_h3.pika import (
     mismatched_base_revision,
     pika_reference_short_edge,
     pika_sigmas,
+    pika_tier,
     read_pika_spec,
 )
 from vllm_omni.diffusion.models.minimax_h3.scheduling_minimax_h3_euler_ancestral import minimax_h3_rf_v_to_x0
@@ -344,6 +345,47 @@ def test_pika_refuses_an_invalid_request_before_encoding(monkeypatch):
     with pytest.raises(OmniClientError, match="num_inference_steps=6"):
         _local_pipe()._prepare_local_conditioning({"prompt": "reference"}, sampling, request_context={})
     assert not encoded
+
+
+@pytest.mark.parametrize(
+    ("height", "width", "video", "expected"),
+    [
+        (480, 832, (1344, 768), (832, 480)),
+        (832, 480, (768, 1344), (480, 832)),
+        (544, 960, (1920, 1080), (960, 544)),
+        (768, 1344, (1344, 768), (1344, 768)),
+        (768, 1344, (640, 360), (1344, 768)),
+    ],
+)
+def test_pika_sizes_video_references_by_the_canvas_tier(height, width, video, expected):
+    from vllm_omni.model_executor.models.minimax_h3.reference_video import _reference_video_shape
+
+    assert _reference_video_shape(*video, pika_tier(height, width)) == expected
+
+
+@pytest.mark.parametrize(("pika", "tier"), [(True, (480, 832 * 480)), (False, None)])
+def test_pika_passes_the_canvas_tier_to_reference_videos(monkeypatch, pika, tier):
+    from vllm_omni.model_executor.models.minimax_h3 import encoder_processing
+
+    pipe = object.__new__(pipeline_module.MiniMaxH3Pipeline)
+    torch.nn.Module.__init__(pipe)
+    pipe.device = torch.device("cpu")
+    pipe._fasth3 = None
+    pipe.supported_tasks = ("ref2va",)
+    pipe.od_config = OmniDiffusionConfig()
+    pipe._pika_spec = _spec() if pika else None
+    tiers = []
+
+    def capture(values, **kwargs):
+        tiers.append(kwargs["tier"])
+        raise RuntimeError("prepared")
+
+    monkeypatch.setattr(encoder_processing, "prepare_reference_videos", capture)
+    prompt = {"prompt": "reference", "multi_modal_data": {"video": "reference.mp4"}}
+    sampling = _sampling(height=480, width=832, extra_args={"task": "ref2va"})
+    with pytest.raises(RuntimeError, match="prepared"):
+        pipe._prepare_local_conditioning(prompt, sampling, request_context={})
+    assert tiers == [tier]
 
 
 def test_pika_long_video_needs_an_explicit_full_mode():

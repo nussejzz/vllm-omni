@@ -35,6 +35,14 @@ PIKA_AUGMENTATION_SEED_OFFSET = 7919
 PIKA_CONDITION_NOISE_AUG = 0.999
 PIKA_NUMERICS_POLICY = {"ref2va": "fp32_conditioning_v1", "fl2va": "bf16_conditioning_v1"}
 PIKA_SERVED_TASKS = frozenset({"ref2va"})
+PIKA_TIERS = (
+    (480, 832 * 480),
+    (544, 960 * 544),
+    (768, 1344 * 768),
+    (1088, 1920 * 1088),
+    (1440, 2560 * 1440),
+    (2176, 3840 * 2176),
+)
 
 
 def pika_sigmas(shift: float) -> list[float]:
@@ -44,6 +52,10 @@ def pika_sigmas(shift: float) -> list[float]:
 
 def pika_reference_short_edge(height: int, width: int) -> int:
     return 1024 if min(height, width) <= 544 else 2048
+
+
+def pika_tier(height: int, width: int) -> tuple[int, int]:
+    return next((tier for tier in PIKA_TIERS if tier[0] >= min(height, width)), PIKA_TIERS[-1])
 
 
 def describe_pika_sigmas() -> str:

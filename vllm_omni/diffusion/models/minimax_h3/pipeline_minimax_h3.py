@@ -232,6 +232,7 @@ from .pika import (
     describe_pika_sigmas,
     mismatched_base_revision,
     pika_reference_short_edge,
+    pika_tier,
     read_pika_spec,
 )
 from .quality_policy import MINIMAX_H3_GENERIC_CACHE_KEY, MiniMaxH3QualityPolicy
@@ -4315,6 +4316,7 @@ class MiniMaxH3Pipeline(
                     sampling,
                     task=task,
                     reference_short_edge_for_canvas=pika_reference_short_edge if self._pika_spec is not None else None,
+                    reference_video_tier_for_canvas=pika_tier if self._pika_spec is not None else None,
                     prepared_reference_videos=self._extract_prepared_reference_videos(raw_prompt),
                     refine_source_video=refine_source_video,
                 )
