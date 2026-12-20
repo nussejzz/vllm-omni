@@ -6,10 +6,10 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, ClassVar
+from typing import TYPE_CHECKING, ClassVar
 
 import torch
 
@@ -40,6 +40,10 @@ PIKA_SERVED_TASKS = frozenset({"ref2va"})
 def pika_sigmas(shift: float) -> list[float]:
     base = torch.tensor(PIKA_KNOTS, dtype=torch.float64) / 1000
     return (shift * base / (1 + (shift - 1) * base)).float().tolist()
+
+
+def pika_reference_short_edge(height: int, width: int) -> int:
+    return 1024 if min(height, width) <= 544 else 2048
 
 
 def describe_pika_sigmas() -> str:
@@ -108,6 +112,11 @@ class PikaSpec:
             raise ValueError(f"{self.name} does not support regenerate")
         if extra.get("keep_steps") is not None:
             raise ValueError(f"{self.name} does not support keep_steps")
+        if extra.get("reference_resize_mode") is not None:
+            raise ValueError(
+                f"{self.name} sizes image references by its release rule; remove "
+                f"reference_resize_mode={extra['reference_resize_mode']!r}"
+            )
         if getattr(sampling, "quality", None) == "high":
             raise ValueError(f"{self.name} requires uncached denoising (Cache-DiT skips steps); use quality=lossless")
         if getattr(sampling, "lora_request", None) is not None:
@@ -120,7 +129,7 @@ class PikaSpec:
             )
 
 
-def _require(manifest: dict[str, Any], key: str, expected: object) -> None:
+def _require(manifest: Mapping[str, object], key: str, expected: object) -> None:
     if manifest.get(key) != expected:
         raise ValueError(f"Unsupported Pika manifest {key}: expected {expected!r}, got {manifest.get(key)!r}")
 
