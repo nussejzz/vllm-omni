@@ -342,6 +342,7 @@ def test_prepare_encoder_inputs_resizes_tiered_reference_videos_with_pil_lanczos
     import numpy as np
     from PIL import Image
 
+    from vllm_omni.inputs.data import OmniDiffusionSamplingParams
     from vllm_omni.model_executor.models.minimax_h3 import encoder_processing as processing
 
     frames = torch.randint(0, 256, (3, 48, 80, 3), dtype=torch.uint8, generator=torch.Generator().manual_seed(0))
@@ -370,7 +371,7 @@ def test_prepare_encoder_inputs_resizes_tiered_reference_videos_with_pil_lanczos
     monkeypatch.setattr(processing, "sample_reference_video_frames", sample)
     prepared = processing.prepare_encoder_inputs(
         {"prompt": "reference", "multi_modal_data": {"video": "reference.mp4"}},
-        SimpleNamespace(extra_args={"task": "ref2va"}),
+        OmniDiffusionSamplingParams(extra_args={"task": "ref2va"}),
     )
 
     assert np.array_equal(prepared.media.videos[0].numpy(), expected)

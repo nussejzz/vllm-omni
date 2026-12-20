@@ -502,7 +502,7 @@ MiniMax-H3 supports the following few-step mechanisms:
   (`manifest.json` next to `adapter.safetensors`), given as the only
   `--lora-path`, becomes the server's fixed startup adapter at scale 1 and
   brings its own re-noising sampler. Requests run six transformer forwards and
-  may send `num_inference_steps=6` or omit it; step execution requires it. The
+  may send `num_inference_steps=6` or omit it. The
   adapter runs only as a runtime LoRA: `merged` and `startup-merge`
   application, model-level CPU offload, layerwise offload and request-level
   LoRAs are refused. See the

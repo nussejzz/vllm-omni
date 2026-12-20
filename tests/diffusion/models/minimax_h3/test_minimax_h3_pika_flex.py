@@ -5,7 +5,6 @@ from __future__ import annotations
 import hashlib
 import json
 from datetime import timedelta
-from types import SimpleNamespace
 
 import pytest
 import torch
@@ -33,6 +32,8 @@ from vllm_omni.diffusion.models.minimax_h3.pika import (
 )
 from vllm_omni.diffusion.models.minimax_h3.scheduling_minimax_h3_euler_ancestral import minimax_h3_rf_v_to_x0
 from vllm_omni.diffusion.models.minimax_h3.time_request import minimax_h3_time_shift_sigmas
+from vllm_omni.diffusion.registry import get_diffusion_pre_process_func
+from vllm_omni.diffusion.request import OmniDiffusionRequest
 from vllm_omni.diffusion.sampler import (
     RENOISE_SAMPLER,
     RenoiseNoiseSource,
@@ -41,6 +42,8 @@ from vllm_omni.diffusion.sampler import (
     resolve_sampler_name,
     sampler_object,
 )
+from vllm_omni.diffusion.sched.step_scheduler import StepScheduler
+from vllm_omni.diffusion.worker.request_batch import DiffusionRequestBatch
 from vllm_omni.errors import OmniClientError
 from vllm_omni.inputs.data import OmniDiffusionSamplingParams
 from vllm_omni.lora.request import LoRARequest
@@ -278,6 +281,28 @@ def test_pika_sigma_positions_and_pipeline_request_validation():
     base.od_config = OmniDiffusionConfig()
     base._pika_spec = None
     assert base._validate_pika_request(_sampling(num_inference_steps=4), "ref2va") is None
+
+
+@pytest.mark.parametrize("model_class_name", ["MiniMaxH3ModularPipeline", "MiniMaxH3Pipeline"])
+def test_pika_server_sets_the_step_count_before_step_scheduler_admission(tmp_path, model_class_name):
+    _artifact(tmp_path)
+    config = OmniDiffusionConfig(model_class_name=model_class_name, lora_path=str(tmp_path), step_execution=True)
+    pre_process = get_diffusion_pre_process_func(config)
+    scheduler = StepScheduler()
+    scheduler.initialize(config)
+    for request_id, steps in (("omitted", None), ("six", 6), ("four", 4)):
+        request = OmniDiffusionRequest(
+            prompt="prompt", sampling_params=_sampling(num_inference_steps=steps), request_id=request_id
+        )
+        scheduler.add_request(pre_process(request))
+    totals = {request_id: progress.total_steps for request_id, progress in scheduler._request_progress.items()}
+    assert totals == {"omitted": 6, "six": 6, "four": 4}
+    other = tmp_path / "other"
+    other.mkdir()
+    save_file({"x": torch.ones(1)}, str(other / "adapter.safetensors"))
+    for lora_path in (None, str(other)):
+        base = OmniDiffusionConfig(model_class_name=model_class_name, lora_path=lora_path, step_execution=True)
+        assert get_diffusion_pre_process_func(base) is None
 
 
 @pytest.mark.parametrize(
@@ -838,8 +863,10 @@ def _run_pika(pipeline, conditioning, extra, control_media=None):
     pipeline._prepare_request_inputs = lambda _prompt, sampling: pipeline._prepare_encoder_conditioning_inputs(
         conditioning, sampling, control_media=control_media
     )
-    request = SimpleNamespace(prompts=["prompt"], sampling_params=_sampling(extra_args=extra, seed=7))
-    return pipeline.forward(request).output
+    request = OmniDiffusionRequest(
+        prompt="prompt", sampling_params=_sampling(extra_args=extra, seed=7), request_id="pika"
+    )
+    return pipeline.forward(DiffusionRequestBatch([request])).output
 
 
 def test_pika_refuses_continue_from():
