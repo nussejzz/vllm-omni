@@ -507,7 +507,8 @@ DiT worker, and samples the new request as a window whose first
 frames are hidden: they are guided by the cached latents (no decode and
 re-encode, the same guides as in-request
 [latent-tail continuation](gh-file:recipes/MiniMaxAI/MiniMax-H3.md#latent-tail-continuation-with-global-temporal-positions-ab))
-and trimmed after decoding, on the chain's global AV timeline.
+and trimmed after decoding. By default the window sits on the chain's global
+AV timeline; `continuation_clock` below can start it at zero instead.
 
 Everything else in the request describes only the clip it returns, exactly as
 without `continue_from`:

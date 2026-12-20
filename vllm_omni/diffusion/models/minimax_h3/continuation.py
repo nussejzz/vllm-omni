@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Literal
 
 import torch
 from vllm.logger import init_logger
@@ -214,8 +214,9 @@ def window_args(
     audio_tail: torch.Tensor | None = None,
     timeline_guide: bool = False,
     audio_origin: int = 0,
-    clock: str = "global",
+    clock: Literal["global", "window"] = "global",
 ) -> dict[str, Any]:
+    """Denoise arguments for one window: global AV clock, window lengths and any tail guide."""
     frames = window.end - window.start
     args = {
         **kwargs,
@@ -245,7 +246,7 @@ def diffuse_continuation(
     text_conditioning: Sequence[tuple[torch.Tensor, torch.Tensor]] | None = None,
     prefix: LatentPrefix | None = None,
     timeline_guides: bool = False,
-    clock: str = "global",
+    clock: Literal["global", "window"] = "global",
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Denoise fresh windows; retain old latents and append only new suffixes.
 

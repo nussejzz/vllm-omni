@@ -20,8 +20,8 @@ from vllm_omni.diffusion.models.minimax_h3.continuation import (
 from vllm_omni.diffusion.worker.utils import StepRequestState
 from vllm_omni.errors import OmniClientError
 from vllm_omni.inputs.data import OmniDiffusionSamplingParams
-from vllm_omni.model_executor.models.minimax_h3.continuation_request import resolve_continuation_clock
 from vllm_omni.model_executor.models.minimax_h3.encoder_processing import prepare_encoder_inputs
+from vllm_omni.model_executor.models.minimax_h3.long_video import resolve_continuation_clock
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu, pytest.mark.diffusion]
 
