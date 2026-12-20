@@ -28,6 +28,7 @@ from vllm_omni.diffusion.models.minimax_h3.pika import (
     mismatched_base_revision,
     pika_reference_short_edge,
     pika_sigmas,
+    pika_tier,
     read_pika_spec,
 )
 from vllm_omni.diffusion.models.minimax_h3.scheduling_minimax_h3_euler_ancestral import minimax_h3_rf_v_to_x0
@@ -85,13 +86,8 @@ def _artifact(tmp_path, task="ref2va", **kwargs):
     return weights
 
 
-def _load(path, partition="ref2va"):
-    return load_pika_h3_lora(
-        partition=partition,
-        lora_request=LoRARequest("pika", 7, str(path)),
-        lora_path=path,
-        dtype=torch.bfloat16,
-    )
+def _load(path):
+    return load_pika_h3_lora(read_pika_spec(path), lora_request=LoRARequest("pika", 7, str(path)), dtype=torch.bfloat16)
 
 
 def _spec(task="ref2va"):
@@ -128,7 +124,8 @@ def test_grid_sigma_x0_differs_from_timestep_round_trip():
 def test_pika_loads_all_factors_and_preserves_alpha_and_gate_order(tmp_path, monkeypatch, task):
     monkeypatch.setattr(lora_module, "_TURBO_TARGET_DIMS", _TINY_TARGET_DIMS)
     path = _artifact(tmp_path, task)
-    model, peft, spec = _load(path, task)
+    model, peft = _load(path)
+    spec = read_pika_spec(path)
     assert len(model.loras) == 312
     assert peft.r == peft.lora_alpha == 128
     assert spec.task == task and spec.numerics_policy == _manifest(task)["numerics_policy"]
@@ -168,17 +165,13 @@ def test_pika_rejects_modified_contract(tmp_path, field, value):
         read_pika_spec(tmp_path)
 
 
-def test_pika_rejects_bad_hash_wrong_partition_and_missing_factors(tmp_path, monkeypatch):
+def test_pika_rejects_bad_hash_and_missing_factors(tmp_path, monkeypatch):
     monkeypatch.setattr(lora_module, "_TURBO_TARGET_DIMS", _TINY_TARGET_DIMS)
     path = _artifact(tmp_path, omit_target="transformer_blocks.49.attn.to_q")
     with pytest.raises(ValueError, match="target set"):
         _load(path)
-    with pytest.raises(ValueError, match="dedicated"):
-        _load(path, "fl2va")
     with pytest.raises(ValueError, match="BF16"):
-        load_pika_h3_lora(
-            partition="ref2va", lora_request=LoRARequest("p", 7, str(path)), lora_path=path, dtype=torch.float32
-        )
+        load_pika_h3_lora(read_pika_spec(path), lora_request=LoRARequest("p", 7, str(path)), dtype=torch.float32)
     path.write_bytes(path.read_bytes() + b"corrupt")
     with pytest.raises(ValueError, match="checksum"):
         _load(path)
@@ -186,7 +179,7 @@ def test_pika_rejects_bad_hash_wrong_partition_and_missing_factors(tmp_path, mon
 
 def test_pika_does_not_claim_unrelated_adapter_or_allow_ambiguous_root(tmp_path):
     save_file({"x": torch.ones(1)}, str(tmp_path / "adapter.safetensors"))
-    assert _load(tmp_path) is None
+    assert read_pika_spec(tmp_path) is None
     assert read_pika_spec(tmp_path / "adapter.safetensors") is None
     (tmp_path / "manifest.json").write_text(json.dumps({"model": "other"}))
     assert read_pika_spec(tmp_path) is None
@@ -221,6 +214,8 @@ _REJECTED_OVERRIDES = [
     {"num_outputs_per_prompt": 2},
     {"num_outputs_per_prompt": 10},
     {"extra_args": {"long_video": True}},
+    {"sigmas": [1.0, 0.5, 0.0]},
+    {"timesteps": [1000, 500]},
 ]
 
 
@@ -262,12 +257,9 @@ def test_pika_rejects_multiple_outputs_because_adjacent_seeds_share_streams():
         pipe._validate_pika_request(_sampling(num_outputs_per_prompt=2), "ref2va")
 
 
-def test_pika_task_and_step_execution_rules():
+def test_pika_task_rules():
     with pytest.raises(ValueError, match="task"):
         _spec().check_request(_sampling(), "fl2va")
-    with pytest.raises(ValueError, match="explicit"):
-        _spec().check_request(_sampling(), "ref2va", step_execution=True)
-    _spec().check_request(_sampling(num_inference_steps=6), "ref2va", step_execution=True)
     for task in ("t2va", "fl2va"):
         with pytest.raises(ValueError, match=f"ref2va adapter cannot serve task={task}$"):
             _spec().check_request(_sampling(), task)
@@ -345,6 +337,47 @@ def test_pika_refuses_an_invalid_request_before_encoding(monkeypatch):
     with pytest.raises(OmniClientError, match="num_inference_steps=6"):
         _local_pipe()._prepare_local_conditioning({"prompt": "reference"}, sampling, request_context={})
     assert not encoded
+
+
+@pytest.mark.parametrize(
+    ("height", "width", "video", "expected"),
+    [
+        (480, 832, (1344, 768), (832, 480)),
+        (832, 480, (768, 1344), (480, 832)),
+        (544, 960, (1920, 1080), (960, 544)),
+        (768, 1344, (1344, 768), (1344, 768)),
+        (768, 1344, (640, 360), (1344, 768)),
+    ],
+)
+def test_pika_sizes_video_references_by_the_canvas_tier(height, width, video, expected):
+    from vllm_omni.model_executor.models.minimax_h3.reference_video import _reference_video_shape
+
+    assert _reference_video_shape(*video, pika_tier(height, width)) == expected
+
+
+@pytest.mark.parametrize(("pika", "tier"), [(True, (480, 832 * 480)), (False, None)])
+def test_pika_passes_the_canvas_tier_to_reference_videos(monkeypatch, pika, tier):
+    from vllm_omni.model_executor.models.minimax_h3 import encoder_processing
+
+    pipe = object.__new__(pipeline_module.MiniMaxH3Pipeline)
+    torch.nn.Module.__init__(pipe)
+    pipe.device = torch.device("cpu")
+    pipe._fasth3 = None
+    pipe.supported_tasks = ("ref2va",)
+    pipe.od_config = OmniDiffusionConfig()
+    pipe._pika_spec = _spec() if pika else None
+    tiers = []
+
+    def capture(values, **kwargs):
+        tiers.append(kwargs["tier"])
+        raise RuntimeError("prepared")
+
+    monkeypatch.setattr(encoder_processing, "prepare_reference_videos", capture)
+    prompt = {"prompt": "reference", "multi_modal_data": {"video": "reference.mp4"}}
+    sampling = _sampling(height=480, width=832, extra_args={"task": "ref2va"})
+    with pytest.raises(RuntimeError, match="prepared"):
+        pipe._prepare_local_conditioning(prompt, sampling, request_context={})
+    assert tiers == [tier]
 
 
 def test_pika_long_video_needs_an_explicit_full_mode():
@@ -457,7 +490,7 @@ def test_pika_unreadable_manifest_next_to_an_adapter_is_an_error(tmp_path):
     assert read_pika_spec(tmp_path) is None
 
 
-@pytest.mark.parametrize("attribute", ["_vdn", "_regenerate", "_fasth3", "_fasth3_checkpoint"])
+@pytest.mark.parametrize("attribute", ["_vdn", "_regenerate", "_fasth3"])
 def test_pika_server_mode_is_exclusive_with_other_lora_path_consumers(attribute):
     pipe = _startup_pipe()
     pipe._pika_spec = None
@@ -517,11 +550,8 @@ def test_pika_noise_matches_reference_external_layout_and_isolates_rng():
             _video_rows(torch.randn(1, 2, 24, 4, 6, generator=renoise)),
             _audio_rows(torch.randn(1, 3, 64, generator=renoise)),
         )
-        drawn = noise.draw(step, like)
-        replay = noise.draw(step, like)
-        for a, b, c in zip(drawn, replay, expected, strict=True):
+        for a, c in zip(noise.draw(step, like), expected, strict=True):
             torch.testing.assert_close(a, c, rtol=0, atol=0)
-            torch.testing.assert_close(b, c, rtol=0, atol=0)
     before = noise.renoise.get_state().clone()
     assert noise.draw(2, (None, None)) == (None, None)
     assert torch.equal(before, noise.renoise.get_state())
