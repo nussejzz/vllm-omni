@@ -633,6 +633,9 @@ curl -s http://localhost:8091/v1/videos \
   with `latent_cache_dir` under rank-local data parallelism
   (`data_parallel_size > 1` with `hsdp_data_parallel` or an allgather layerwise
   offload), where each DP rank runs its own request.
+- The [MiniMax H3 long-video client](../features/minimax_h3_long_video.md)
+  plans these chains from a length, a storyboard or a reference video,
+  regenerates single clips with `continue_into` and splices the film.
 
 ### MiniMax H3 Early-Only Video Conditioning (`keep_steps`)
 
@@ -809,3 +812,5 @@ walkthroughs, see:
   for Wan2.2-S2V audio-driven lip-sync generation
 - [Cosmos3 recipes](https://github.com/vllm-project/vllm-omni/blob/main/recipes/cosmos3/Cosmos3-Nano.md)
   for model-specific video-to-video examples and conditioning controls
+- [MiniMax H3 long video](../features/minimax_h3_long_video.md)
+  for chained continuation, single-clip regeneration and splicing
