@@ -891,11 +891,11 @@ def test_base_build_inputs_unchanged_without_pika(monkeypatch):
         ref_audio_t=None,
     )
     assert inputs["noise_source"] is None and inputs["sampler"] == "euler"
-    assert checked == []
     video, audio = pipe._initial_noise(seed=5, latent_t=2, latent_h=4, latent_w=6, audio_t=3)
     torch.testing.assert_close(inputs["video_rows"], video, rtol=0, atol=0)
     torch.testing.assert_close(inputs["audio_rows"], audio, rtol=0, atol=0)
     assert inputs["sigmas_video"] == minimax_h3_time_shift_sigmas(num_steps=4, shift_scale=12.0)
+    assert checked == []
 
 
 def test_noise_replication_guard_is_a_noop_on_one_rank():
