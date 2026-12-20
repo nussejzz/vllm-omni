@@ -586,14 +586,19 @@ curl -s http://localhost:8091/v1/videos \
   on the chain's timeline.
   The window minus the overlap must be a multiple of 3 frames and longer than
   any hidden overlap, so that new frames separate the two overlaps (with the
-  default overlap and up to 15 seconds: a first clip of 124, 175, 226, 277 or
+  default overlap and 4 to 15 seconds: a first clip of 124, 175, 226, 277 or
   328 frames, or a `continue_from` clip of 102, 153, 204, 255 or 306 frames). It
   samples one window in request execution and cannot be combined with
   `long_video_mode=continuation`, step execution, control, `keep_steps`,
   `latent_refine`, regenerate, latent-mask editing, `audio_mode=lock_source` or
-  `--kv-isolate`, and FastH3 V2 and Preview weights refuse it, as they refuse
-  timeline guides. With `continue_return_overlap`, the clip also starts with its
-  hidden overlap, so it returns both overlaps.
+  `--kv-isolate`. Its tail guide has the limits of a timeline guide: it needs
+  `quality=lossless` and base H3 weights or FastH3 Omni, and cache
+  acceleration and an active LoRA under startup-merge refuse it. With
+  `continue_return_overlap`, the clip also starts with its hidden overlap, so
+  it returns both overlaps. Holding both ends does not make the new frames
+  continuous with the held tail: a clip regenerated with another prompt, or
+  with some few-step adapters even with the same prompt, can change abruptly
+  where the held tail starts.
 - `continuation_clock` (default `global`) sets where the window sits on the AV
   timeline. `global` places it at its frame on the chain's timeline (a temporal
   RoPE offset of `start * 5 / 3`); `window` starts the request's media
