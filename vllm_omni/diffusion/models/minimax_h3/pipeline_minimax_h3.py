@@ -111,6 +111,7 @@ from vllm_omni.model_executor.models.minimax_h3.continuation_request import (
 )
 from vllm_omni.model_executor.models.minimax_h3.encoder_processing import (
     PreparedEncoderInputs,
+    ReferenceAudioEncodings,
     continuation_inherits_source_canvas,
     encode_media,
     prepare_encoder_inputs,
@@ -4117,7 +4118,11 @@ class MiniMaxH3Pipeline(
             tensors[name] = _broadcast_tensor(source, dtype=dtype, device=self.device) if dtype is not None else None
         return MiniMaxH3EncoderMediaConditioning(**metadata, **tensors)
 
-    def _encode_local_media(self, media: MiniMaxH3EncoderMediaInput | None) -> MiniMaxH3EncoderMediaConditioning:
+    def _encode_local_media(
+        self,
+        media: MiniMaxH3EncoderMediaInput | None,
+        reference_audio: ReferenceAudioEncodings | None = None,
+    ) -> MiniMaxH3EncoderMediaConditioning:
         # The error-status gather moves Python objects, so it has to travel
         # host-side over the gloo group like every other object collective
         # here (issue #10645). The tensor broadcasts keep the device group.
@@ -4136,6 +4141,7 @@ class MiniMaxH3Pipeline(
                     audio_vae=self.audio_vae,
                     emit_conditioning=rank == 0,
                     component_scope=self._component_on_device,
+                    reference_audio=reference_audio,
                 )
         except ValueError as exc:
             error = OmniClientError(str(exc))
@@ -4290,7 +4296,7 @@ class MiniMaxH3Pipeline(
         """
         _, rank, _ = _dit_cpu_rank_world()
         prompts = (sampling.extra_args or {}).get("continuation_prompts")
-        prepared = text_conditioning = None
+        prepared = text_conditioning = reference_audio = None
         initial_noise_params = None
         visual_noise_params = None
         base_encode_needed = False
@@ -4329,6 +4335,9 @@ class MiniMaxH3Pipeline(
                     raise OmniClientError(
                         "MiniMax H3 diffusion stage requires text encoder conditioning when text_encoder is not loaded"
                     )
+                audio_vae = getattr(self, "audio_vae", None)
+                if audio_vae is not None and not getattr(audio_vae, "decode_only", False):
+                    reference_audio = ReferenceAudioEncodings(audio_vae, component_scope=self._component_on_device)
                 prepared = prepare_encoder_inputs(
                     raw_prompt,
                     sampling,
@@ -4336,6 +4345,7 @@ class MiniMaxH3Pipeline(
                     reference_short_edge_for_canvas=pika_reference_short_edge if self._pika_spec is not None else None,
                     prepared_reference_videos=self._extract_prepared_reference_videos(raw_prompt),
                     refine_source_video=refine_source_video,
+                    reference_audio=reference_audio,
                 )
                 # CodeVideoModel keep_steps: validate and normalize before any
                 # encoder work, then encode the image-only presentation only
@@ -4519,7 +4529,7 @@ class MiniMaxH3Pipeline(
                 encode_only=True,
                 encode_audio=file_backed_vaes and self._media_requires_audio_encoder(media_input),
             ):
-                media = self._encode_local_media(media_input)
+                media = self._encode_local_media(media_input, reference_audio=reference_audio)
             if initial_noise is not None:
                 assert request_context is not None
                 request_context["precomputed_initial_noise"] = initial_noise.result()

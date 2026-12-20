@@ -354,7 +354,7 @@ def test_request_encodes_only_window_prompts_and_prepares_references_once(monkey
         encoded.append(prepared)
         return torch.full((3, 5120), len(encoded), dtype=torch.bfloat16), torch.zeros(3, dtype=torch.long)
 
-    def encode_media(media):
+    def encode_media(media, reference_audio=None):
         encoded_media.append(media)
         return MiniMaxH3EncoderMediaConditioning(
             task=media.task,
@@ -489,7 +489,7 @@ def _local_pipeline(monkeypatch, task, *, load_text_encoder=True):
         encoded.append(prepared)
         return torch.full((3, 5120), len(encoded), dtype=torch.bfloat16), torch.zeros(3, dtype=torch.long)
 
-    def encode_media(media):
+    def encode_media(media, reference_audio=None):
         encoded_media.append(media)
         return MiniMaxH3EncoderMediaConditioning(
             task=media.task,
