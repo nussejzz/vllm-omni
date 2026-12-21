@@ -36,6 +36,7 @@ RESERVED_EXTRA = (
 )
 RESERVED_FIELDS = ("prompt", "num_frames", "seconds", "fps", "seed", "extra_params")
 CROSSFADE_SECONDS = 0.015
+HARD_CUT_CROSSFADE_SECONDS = 0.03
 LOSSLESS_CLIPS = {"crf": "0", "preset": "ultrafast", "threads": "0"}
 ASPECT_RATIOS = {"21:9": 21 / 9, "16:9": 16 / 9, "4:3": 4 / 3, "1:1": 1.0, "3:4": 3 / 4, "9:16": 9 / 16}
 
@@ -98,18 +99,26 @@ def decode_audio(path: Path, sample_rate: int) -> np.ndarray:
     return np.frombuffer(pcm, np.float32).reshape(-1, 2).T
 
 
+def crossfade_samples(plan: dict, piece: dict, sample_rate: int) -> int:
+    if not piece["crossfade"]:
+        return 0
+    hard_cut = plan["hops"][piece["hop"]]["parent"] is None
+    return round((HARD_CUT_CROSSFADE_SECONDS if hard_cut else CROSSFADE_SECONDS) * sample_rate)
+
+
 def film_audio(plan: dict, pieces: list[dict], clips: list[Path], sample_rate: int) -> np.ndarray:
-    fade = round(CROSSFADE_SECONDS * sample_rate)
+    fades = [crossfade_samples(plan, piece, sample_rate) for piece in pieces]
     total = round(plan["film_frames"] / plan["geometry"]["fps"] * sample_rate)
-    film = np.zeros((2, total + fade), np.float32)
-    ramp = np.linspace(0.0, 1.0, fade, endpoint=False, dtype=np.float32)
+    film = np.zeros((2, total + max(fades, default=0)), np.float32)
     for j, (piece, clip) in enumerate(zip(pieces, clips)):
         start, end = (round(t * sample_rate) for t in piece["audio"])
         offset = round(piece["audio_offset"] * sample_rate)
-        length = end - start + (fade if j + 1 < len(pieces) and pieces[j + 1]["crossfade"] else 0)
+        length = end - start + (fades[j + 1] if j + 1 < len(pieces) else 0)
         pcm = decode_audio(clip, sample_rate)[:, offset : offset + length]
         pcm = np.pad(pcm, ((0, 0), (0, length - pcm.shape[1])))
-        if piece["crossfade"]:
+        fade = fades[j]
+        if fade:
+            ramp = np.linspace(0.0, 1.0, fade, endpoint=False, dtype=np.float32)
             pcm[:, :fade] = film[:, start : start + fade] * (1 - ramp) + pcm[:, :fade] * ramp
         film[:, start : start + length] = pcm
     return film[:, :total]
