@@ -308,6 +308,32 @@ def test_pika_task_rules():
             _spec().check_request(_sampling(), task)
 
 
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [
+        ("flow_shift", 0),
+        ("flow_shift", ""),
+        ("flow_shift", None),
+        ("audio_flow_shift", 0),
+        ("audio_flow_shift", ""),
+        ("audio_flow_shift", None),
+        ("sampler", ""),
+    ],
+)
+def test_pika_request_refuses_zero_empty_and_null_sampling_values(key, value):
+    with pytest.raises(ValueError, match=f"{key}=.*{value!r}$"):
+        _spec().check_request(_sampling(extra_args={key: value}), "ref2va")
+
+
+def test_pika_request_type_error_is_a_400():
+    pipe = object.__new__(pipeline_module.MiniMaxH3Pipeline)
+    pipe.od_config = OmniDiffusionConfig()
+    pipe._pika_spec = _spec()
+    with pytest.raises(OmniClientError, match="not 'list'$") as refused:
+        pipe._validate_pika_request(_sampling(num_inference_steps=[6]), "ref2va")
+    assert refused.value.status_code == 400
+
+
 def test_pika_sigma_positions_and_pipeline_request_validation():
     pipe = object.__new__(pipeline_module.MiniMaxH3Pipeline)
     pipe.od_config = OmniDiffusionConfig()
@@ -1114,6 +1140,40 @@ def test_pika_request_preparation_uses_release_noise_and_pins_anchors(monkeypatc
         torch.testing.assert_close(call["video_rows"][~branch.update_mask], anchor, rtol=0, atol=0)
 
 
+def test_pika_condition_noise_follows_the_packed_reference_order():
+    pipe = _step_pipeline(_SegmentMeanModel())
+    pipe._pika_spec = _spec()
+    shapes = [(1, 4, 6), (2, 2, 4)]
+    clean = torch.linspace(-1.001, 1.001, 10 * 96).reshape(10, 96)
+    inputs = pipe._build_denoise_inputs(
+        task="ref2va",
+        text_embeddings=torch.ones(3, 8),
+        text_tags=torch.ones(3, dtype=torch.long),
+        seed=42,
+        latent_t=2,
+        latent_h=4,
+        latent_w=6,
+        audio_t=3,
+        num_frames=22,
+        num_steps=6,
+        video_shift=12.0,
+        audio_shift=3.0,
+        base_schedule=pipe._pika_spec.base_schedule,
+        visual_condition=clean,
+        visual_condition_shape=None,
+        audio_condition=None,
+        ref_audio_t=None,
+        ref_blocks=[
+            {"kind": "image", "latent_h": 4, "latent_w": 6},
+            {"kind": "video", "ref_audio_t": 0, "latent_t": 2, "latent_h": 2, "latent_w": 4},
+        ],
+        visual_condition_shapes=shapes,
+    )
+    generator = torch.Generator().manual_seed(42 + 7919)
+    eps = torch.cat([_video_rows(torch.randn(1, t, 24, h, w, generator=generator)) for t, h, w in shapes])
+    torch.testing.assert_close(inputs["cond_anchor"], 0.999 * clean + (1.0 - 0.999) * eps, rtol=0, atol=0)
+
+
 def test_pika_prepare_encode_hands_the_request_noise_to_step_sampling():
     model = _SegmentMeanModel()
     branch, video, audio = _make_branch(text_len=9, latent_t=2, latent_h=4, latent_w=6, audio_t=3, seed=5)
@@ -1212,7 +1272,7 @@ def test_pika_requests_do_not_precompute_the_base_noise(monkeypatch, pika):
     def noise_worker(**_kwargs):
         raise RuntimeError("base noise worker")
 
-    def encode_media(_media):
+    def encode_media(_media, **_kwargs):
         raise RuntimeError("media encoded")
 
     pipe = _local_pipe(pika)
