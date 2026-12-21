@@ -156,6 +156,7 @@ from .continuation import (
     LatentPrefix,
     LatentSuffix,
     _audio_t,
+    check_suffix_guides,
     continuation_uses_timeline_guides,
     diffuse_continuation,
     later_windows_drop_text_images,
@@ -241,9 +242,9 @@ from .pika import (
     PikaSpec,
     describe_pika_sigmas,
     mismatched_base_revision,
-    pika_reference_short_edge,
-    pika_tier,
+    pika_reference_sizing,
     read_pika_spec,
+    read_startup_pika_spec,
 )
 from .quality_policy import MINIMAX_H3_GENERIC_CACHE_KEY, MiniMaxH3QualityPolicy
 from .reference_isolation import reference_isolation_enabled
@@ -604,6 +605,11 @@ def _fit_audio_t(value: torch.Tensor, audio_t: int, *, fill: float) -> torch.Ten
 def get_minimax_h3_post_process_func(od_config: OmniDiffusionConfig):
     del od_config
     return _minimax_h3_post_process
+
+
+def get_minimax_h3_pre_process_func(od_config: OmniDiffusionConfig):
+    spec = read_startup_pika_spec(od_config.lora_path)
+    return None if spec is None else spec.fill_request_defaults
 
 
 def _expose_padded_audio_tail(
@@ -1226,16 +1232,7 @@ class MiniMaxH3Pipeline(
             )
 
     def _resolve_startup_pika(self, od_config: OmniDiffusionConfig, *, modular: bool) -> PikaSpec | None:
-        lora_path = od_config.lora_path
-        if isinstance(lora_path, (list, tuple)):
-            if len(lora_path) != 1:
-                if any(read_pika_spec(path) is not None for path in lora_path):
-                    raise ValueError("Pika H3 Flex must be the only --lora-path adapter")
-                return None
-            lora_path = lora_path[0]
-        if not lora_path:
-            return None
-        spec = read_pika_spec(lora_path)
+        spec = read_startup_pika_spec(od_config.lora_path)
         if spec is None:
             return None
         if spec.task not in PIKA_SERVED_TASKS:
@@ -4359,14 +4356,13 @@ class MiniMaxH3Pipeline(
                         "MiniMax H3 diffusion stage requires text encoder conditioning when text_encoder is not loaded"
                     )
                 audio_vae = getattr(self, "audio_vae", None)
-                if audio_vae is not None and not getattr(audio_vae, "decode_only", False):
+                if audio_vae is not None and not audio_vae.decode_only:
                     reference_audio = ReferenceAudioEncodings(audio_vae, component_scope=self._component_on_device)
                 prepared = prepare_encoder_inputs(
                     raw_prompt,
                     sampling,
                     task=task,
-                    reference_short_edge_for_canvas=pika_reference_short_edge if self._pika_spec is not None else None,
-                    reference_video_tier_for_canvas=pika_tier if self._pika_spec is not None else None,
+                    reference_sizing_for_canvas=pika_reference_sizing if self._pika_spec is not None else None,
                     prepared_reference_videos=self._extract_prepared_reference_videos(raw_prompt),
                     refine_source_video=refine_source_video,
                     reference_audio=reference_audio,
@@ -5094,6 +5090,8 @@ class MiniMaxH3Pipeline(
                     frame_offset=latent_continuation.prefix.overlap_frames if latent_continuation is not None else 0,
                 )
             )
+            if latent_suffix is not None:
+                check_suffix_guides(guide_blocks, conditioning.num_frames, latent_suffix)
         num_outputs = _resolve_minimax_h3_num_outputs(sampling.num_outputs_per_prompt)
         cache_key = extra.get(LATENT_CACHE_KEY)
         self._bind_adapter_heads(turbo_spec)

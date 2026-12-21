@@ -559,35 +559,6 @@ def _reuse_prepared_reference_videos(
     return prepared
 
 
-@dataclass(frozen=True)
-class PreparedEncoderInputs:
-    """CPU-owned media and Qwen presentation inputs, independent of a runner."""
-
-    prompt: str
-    media: MiniMaxH3EncoderMediaInput
-    images: list[Image.Image]
-    qwen_videos: list[tuple[np.ndarray, dict[str, Any]]]
-    video_timestamps: list[list[float]]
-    condition_labels: list[tuple[str, int]]
-
-
-def _effective_audio_inputs(
-    video_audios: Sequence[tuple[torch.Tensor, int] | None],
-    standalone_audios: Sequence[tuple[torch.Tensor, int]],
-    *,
-    max_standalone_seconds: float,
-) -> list[tuple[torch.Tensor, int]]:
-    """Return the waveforms exactly as the audio WVAE will consume them."""
-    if not math.isfinite(max_standalone_seconds) or max_standalone_seconds <= 0:
-        raise ValueError("max_standalone_seconds must be positive and finite")
-    audio_inputs = [item for item in video_audios if item is not None]
-    audio_inputs.extend(
-        (waveform[..., : int(round(max_standalone_seconds * sample_rate))], sample_rate)
-        for waveform, sample_rate in standalone_audios
-    )
-    return audio_inputs
-
-
 class _WaveformEncoder(Protocol):
     def encode_waveform(self, waveform: torch.Tensor, sample_rate: int) -> tuple[torch.Tensor, int]: ...
 
@@ -626,6 +597,35 @@ class ReferenceAudioEncodings:
         return None
 
 
+@dataclass(frozen=True)
+class PreparedEncoderInputs:
+    """CPU-owned media and Qwen presentation inputs, independent of a runner."""
+
+    prompt: str
+    media: MiniMaxH3EncoderMediaInput
+    images: list[Image.Image]
+    qwen_videos: list[tuple[np.ndarray, dict[str, Any]]]
+    video_timestamps: list[list[float]]
+    condition_labels: list[tuple[str, int]]
+
+
+def _effective_audio_inputs(
+    video_audios: Sequence[tuple[torch.Tensor, int] | None],
+    standalone_audios: Sequence[tuple[torch.Tensor, int]],
+    *,
+    max_standalone_seconds: float,
+) -> list[tuple[torch.Tensor, int]]:
+    """Return the waveforms exactly as the audio WVAE will consume them."""
+    if not math.isfinite(max_standalone_seconds) or max_standalone_seconds <= 0:
+        raise ValueError("max_standalone_seconds must be positive and finite")
+    audio_inputs = [item for item in video_audios if item is not None]
+    audio_inputs.extend(
+        (waveform[..., : int(round(max_standalone_seconds * sample_rate))], sample_rate)
+        for waveform, sample_rate in standalone_audios
+    )
+    return audio_inputs
+
+
 def _reference_kinds(
     order: object, images: int, videos: int, audios: int, *, drop_audio: bool = False
 ) -> tuple[str, ...]:
@@ -657,8 +657,7 @@ def prepare_encoder_inputs(
     sampling: Any,
     *,
     task: str | None = None,
-    reference_short_edge_for_canvas: Callable[[int, int], int] | None = None,
-    reference_video_tier_for_canvas: Callable[[int, int], tuple[int, int]] | None = None,
+    reference_sizing_for_canvas: Callable[[int, int], tuple[int, tuple[int, int]]] | None = None,
     prepared_reference_videos: list[dict[str, Any]] | None = None,
     refine_source_video: bool = False,
     reference_audio: ReferenceAudioEncodings | None = None,
@@ -821,9 +820,10 @@ def prepare_encoder_inputs(
 
     reference_resize_mode = extra_args.get("reference_resize_mode")
     reference_short_edge = MINIMAX_H3_REFERENCE_IMAGE_SHORT_EDGE
-    if reference_short_edge_for_canvas is not None:
+    reference_video_tier: tuple[int, int] | None = None
+    if reference_sizing_for_canvas is not None:
         reference_resize_mode = "diffusers"
-        reference_short_edge = reference_short_edge_for_canvas(height, width)
+        reference_short_edge, reference_video_tier = reference_sizing_for_canvas(height, width)
     images = _prepare_encoder_images(
         task,
         raw_images,
@@ -867,9 +867,7 @@ def prepare_encoder_inputs(
                         workdir=workdir,
                         start_time_seconds=extra_args.get("start_time_seconds"),
                         frame_workers=reference_frame_workers(),
-                        tier=None
-                        if reference_video_tier_for_canvas is None
-                        else reference_video_tier_for_canvas(height, width),
+                        tier=reference_video_tier,
                     )
                 audio_pool = ThreadPoolExecutor(max_workers=1)
                 try:
