@@ -51,7 +51,7 @@ from vllm_omni.errors import OmniClientError
 from vllm_omni.inputs.data import OmniDiffusionSamplingParams
 from vllm_omni.lora.request import LoRARequest
 
-from .test_minimax_h3_lora import _TINY_TARGET_DIMS, _write_tiny_turbo
+from .test_minimax_h3_lora import _TINY_ADALN_TARGET_DIMS, _TINY_TARGET_DIMS, _write_tiny_turbo
 from .test_minimax_h3_step_execution import _make_branch, _make_state, _SegmentMeanModel, _step_pipeline
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu, pytest.mark.diffusion]
@@ -181,6 +181,16 @@ def test_pika_rejects_bad_hash_and_missing_factors(tmp_path, monkeypatch):
     path.write_bytes(path.read_bytes() + b"corrupt")
     with pytest.raises(ValueError, match="checksum"):
         _load(path)
+
+
+@pytest.mark.parametrize(
+    "layout", [{"target_alpha": 128.0}, {"target_alpha": 128.0, "adaln_rank": 16, "adaln_alpha": 16.0}]
+)
+def test_pika_rejects_per_target_alpha_and_adaln_pairs(tmp_path, monkeypatch, layout):
+    monkeypatch.setattr(lora_module, "_TURBO_TARGET_DIMS", _TINY_TARGET_DIMS)
+    monkeypatch.setattr(lora_module, "_TURBO_ADALN_TARGET_DIMS", _TINY_ADALN_TARGET_DIMS)
+    with pytest.raises(ValueError, match="no per-target alpha or AdaLN pairs"):
+        _load(_artifact(tmp_path, **layout))
 
 
 def test_pika_does_not_claim_unrelated_adapter_or_allow_ambiguous_root(tmp_path):
@@ -453,6 +463,10 @@ def test_pika_startup_mode_is_claimed_only_by_a_pika_lora_path(tmp_path):
             _startup_pipe()._resolve_startup_pika(
                 OmniDiffusionConfig(lora_path=str(tmp_path), lora_application="merged"), modular=False
             )
+        with pytest.raises(ValueError, match="lora_backend=peft"):
+            _startup_pipe()._resolve_startup_pika(
+                OmniDiffusionConfig(lora_path=str(tmp_path), lora_backend="distill"), modular=False
+            )
         with pytest.raises(ValueError, match="original"):
             _startup_pipe()._resolve_startup_pika(OmniDiffusionConfig(lora_path=str(tmp_path)), modular=True)
         fasth3 = _startup_pipe()
@@ -528,6 +542,16 @@ def test_pika_unreadable_manifest_next_to_an_adapter_is_an_error(tmp_path):
         read_pika_spec(tmp_path)
     (tmp_path / "adapter.safetensors").unlink()
     assert read_pika_spec(tmp_path) is None
+
+
+def test_pika_manifest_applies_only_to_its_sibling_adapter(tmp_path):
+    _artifact(tmp_path)
+    save_file({"x": torch.ones(1)}, str(tmp_path / "other.safetensors"))
+    with pytest.raises(ValueError, match="only to its sibling adapter.safetensors"):
+        read_pika_spec(tmp_path / "other.safetensors")
+    (tmp_path / "adapter.safetensors").unlink()
+    with pytest.raises(ValueError, match="weights not found"):
+        read_pika_spec(tmp_path)
 
 
 @pytest.fixture
@@ -616,6 +640,26 @@ def test_pika_adapter_only_loads_as_the_startup_adapter(tmp_path, monkeypatch):
     with pytest.raises(ValueError, match="incomplete"):
         pipe._validate_diffusion_lora_binding(lora_model=model, bound_lora_names=frozenset())
     pipe._validate_diffusion_lora_binding(lora_model=model, bound_lora_names=frozenset(model.loras))
+
+
+@pytest.mark.parametrize(
+    ("offload", "mode"),
+    [
+        ({"enable_cpu_offload": True}, "model-level CPU offload"),
+        ({"enable_layerwise_offload": True}, "layerwise offload"),
+    ],
+)
+def test_pika_adapter_refuses_dit_weight_offload(tmp_path, monkeypatch, offload, mode):
+    monkeypatch.setattr(lora_module, "_TURBO_TARGET_DIMS", _TINY_TARGET_DIMS)
+    path = _artifact(tmp_path)
+    pipe = _startup_pipe()
+    pipe._turbo_lora_specs, pipe._native_lora_specs = {}, {}
+    pipe._pika_spec = read_pika_spec(path)
+    pipe.od_config = OmniDiffusionConfig(**offload)
+    request = LoRARequest("pika", 7, str(tmp_path))
+    with pytest.raises(ValueError, match=f"Pika dynamic LoRA does not support {mode}$"):
+        pipe._load_diffusion_lora_adapter(lora_request=request, lora_path=str(tmp_path), dtype=torch.bfloat16)
+    assert pipe._pika_lora_id is None
 
 
 def _noise(seed=42):
@@ -909,6 +953,52 @@ def test_pika_prepare_encode_hands_the_request_noise_to_step_sampling():
     assert state.denoise_completed
     torch.testing.assert_close(state.latents, expected_video, rtol=0, atol=0)
     torch.testing.assert_close(state.extra[pipeline_module._STEP_AUDIO_ROWS], expected_audio, rtol=0, atol=0)
+
+
+def _pika_request(call):
+    return call(
+        task="ref2va",
+        text_embeddings=torch.ones(3, 8),
+        text_tags=torch.ones(3, dtype=torch.long),
+        seed=42,
+        latent_t=2,
+        latent_h=4,
+        latent_w=6,
+        audio_t=3,
+        num_frames=22,
+        num_steps=6,
+        video_shift=12.0,
+        audio_shift=3.0,
+        base_schedule=_spec().base_schedule,
+        visual_condition=torch.linspace(-1.001, 1.001, 6 * 96).reshape(6, 96),
+        visual_condition_shape=(1, 4, 6),
+        audio_condition=None,
+        ref_audio_t=None,
+        ref_blocks=[{"kind": "image", "latent_h": 4, "latent_w": 6}],
+    )
+
+
+def test_pika_request_mode_diffuse_hands_the_request_noise_to_the_loop():
+    model = _SegmentMeanModel()
+    pipe = _step_pipeline(model)
+    pipe._pika_spec = _spec()
+    pipe._cache_dit_runtime = None
+    inputs = _pika_request(pipe._build_denoise_inputs)
+    rows = minimax_h3_denoise_loop(
+        model=model,
+        positive=inputs["branch"],
+        initial_video_rows=inputs["video_rows"],
+        initial_audio_rows=inputs["audio_rows"],
+        keyframe_cond_rows=inputs["cond_anchor"],
+        sigmas_video=pika_sigmas(12.0),
+        sigmas_audio=pika_sigmas(3.0),
+        device=torch.device("cpu"),
+        sampler=RENOISE_SAMPLER,
+        noise_source=_noise(),
+    )
+    expected = pipe._unpack_denoised_rows(inputs["branch"], *rows, latent_t=2, latent_h=4, latent_w=6, audio_t=3)
+    for latent, reference in zip(_pika_request(pipe.diffuse), expected, strict=True):
+        torch.testing.assert_close(latent, reference, rtol=0, atol=0)
 
 
 def test_base_build_inputs_unchanged_without_pika(monkeypatch):

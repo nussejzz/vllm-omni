@@ -338,7 +338,10 @@ def test_encoder_runs_video_and_audio_components_on_ar_model() -> None:
     assert conditioning.ref_blocks[1]["kind"] == "video_audio"
 
 
-def test_prepare_encoder_inputs_resizes_tiered_reference_videos_with_pil_lanczos(monkeypatch) -> None:
+@pytest.mark.parametrize("decoded", [False, True], ids=["transcoded", "decoded"])
+def test_prepare_encoder_inputs_resizes_tiered_reference_videos_with_pil_lanczos(monkeypatch, decoded) -> None:
+    from concurrent.futures import Future
+
     import numpy as np
     from PIL import Image
 
@@ -350,19 +353,19 @@ def test_prepare_encoder_inputs_resizes_tiered_reference_videos_with_pil_lanczos
     expected = np.stack([np.asarray(Image.fromarray(f).resize((64, 32), Image.Resampling.LANCZOS)) for f in frames])
     sampled = []
     monkeypatch.setattr(processing, "resolve_minimax_h3_shape", lambda *_args: (32, 32, 240, 60, 400))
-    monkeypatch.setattr(
-        processing,
-        "prepare_reference_videos",
-        lambda *_args, **_kwargs: [
-            {
-                "prepared_path": "prepared.mp4",
-                "original_path": "reference.mp4",
-                "input_has_audio": False,
-                "resize": (64, 32),
-            }
-        ],
-    )
-    monkeypatch.setattr(processing, "load_video_frames", lambda _path: frames)
+    item: dict[str, object] = {
+        "prepared_path": None if decoded else "prepared.mp4",
+        "original_path": "reference.mp4",
+        "input_has_audio": False,
+        "resize": (64, 32),
+    }
+    if decoded:
+        future: Future[torch.Tensor] = Future()
+        future.set_result(torch.from_numpy(frames))
+        item["frames"] = future
+    else:
+        monkeypatch.setattr(processing, "load_video_frames", lambda _path: frames)
+    monkeypatch.setattr(processing, "prepare_reference_videos", lambda *_args, **_kwargs: [item])
 
     def sample(*_args, decoded_frames, **_kwargs):
         sampled.append(decoded_frames)
