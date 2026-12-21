@@ -617,8 +617,8 @@ def test_film_audio_tiles_concatenated_clips_and_crossfades_cuts(lv, client, mon
     monkeypatch.setattr(client, "decode_audio", lambda path, rate: np.full((2, 6 * rate), level[path.name], np.float32))
     film = client.film_audio(plan, pieces, [tmp_path / "a.mp4", tmp_path / "b.mp4"], 1000)
     assert film.shape == (2, 10000)
-    assert np.all(film[:, :5000] == 1.0) and np.all(film[:, 5015:] == 0.5)
-    assert np.allclose(film[0, 5000:5015], 1.0 - 0.5 * np.arange(15) / 15)
+    assert np.all(film[:, :5000] == 1.0) and np.all(film[:, 5030:] == 0.5)
+    assert np.allclose(film[0, 5000:5030], 1.0 - 0.5 * np.arange(30) / 30)
     chain = lv.plan(720, prompt="p", return_overlap=False)
     pieces = lv.splice_pieces(chain, lv.Geometry())
     clips = [tmp_path / f"{i}.mp4" for i in range(3)]
