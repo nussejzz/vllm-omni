@@ -30,6 +30,7 @@ from vllm_omni.diffusion.models.minimax_h3.pika import (
     pika_sigmas,
     pika_tier,
     read_pika_spec,
+    read_startup_pika_spec,
 )
 from vllm_omni.diffusion.models.minimax_h3.scheduling_minimax_h3_euler_ancestral import minimax_h3_rf_v_to_x0
 from vllm_omni.diffusion.models.minimax_h3.time_request import minimax_h3_time_shift_sigmas
@@ -45,6 +46,7 @@ from vllm_omni.diffusion.sampler import (
 )
 from vllm_omni.diffusion.sched.step_scheduler import StepScheduler
 from vllm_omni.diffusion.worker.request_batch import DiffusionRequestBatch
+from vllm_omni.diffusion.worker.utils import StepRequestState
 from vllm_omni.errors import OmniClientError
 from vllm_omni.inputs.data import OmniDiffusionSamplingParams
 from vllm_omni.lora.request import LoRARequest
@@ -472,6 +474,19 @@ def test_pika_startup_mode_is_claimed_only_by_a_pika_lora_path(tmp_path):
         torch.backends.cuda.matmul.allow_tf32, torch.backends.cudnn.allow_tf32 = previous
 
 
+def test_pika_must_be_the_only_startup_lora_path(tmp_path):
+    pika, other = tmp_path / "pika", tmp_path / "other"
+    pika.mkdir()
+    other.mkdir()
+    _artifact(pika)
+    save_file({"x": torch.ones(1)}, str(other / "adapter.safetensors"))
+    for paths in ((pika, other), (other, pika)):
+        with pytest.raises(ValueError, match="must be the only --lora-path adapter"):
+            read_startup_pika_spec([str(path) for path in paths])
+    assert read_startup_pika_spec([str(other), str(other / "adapter.safetensors")]) is None
+    assert read_startup_pika_spec([str(pika)]) == read_pika_spec(pika)
+
+
 def test_pika_refuses_a_separate_encoder_stage_and_the_fl2va_adapter(tmp_path):
     ref2va, fl2va = tmp_path / "ref2va", tmp_path / "fl2va"
     ref2va.mkdir()
@@ -864,6 +879,36 @@ def test_pika_request_preparation_uses_release_noise_and_pins_anchors(monkeypatc
     torch.testing.assert_close(video[~branch.update_mask], anchor, rtol=0, atol=0)
     for call in model.calls:
         torch.testing.assert_close(call["video_rows"][~branch.update_mask], anchor, rtol=0, atol=0)
+
+
+def test_pika_prepare_encode_hands_the_request_noise_to_step_sampling():
+    model = _SegmentMeanModel()
+    branch, video, audio = _make_branch(text_len=9, latent_t=2, latent_h=4, latent_w=6, audio_t=3, seed=5)
+    expected_video, expected_audio = _pika_loop(model, branch, video, audio, 5)
+    inputs = {
+        "branch": branch,
+        "video_rows": video,
+        "audio_rows": audio,
+        "cond_anchor": None,
+        "audio_anchor": None,
+        "sigmas_video": pika_sigmas(12.0),
+        "sigmas_audio": pika_sigmas(3.0),
+        "sampler": RENOISE_SAMPLER,
+        "noise_source": _noise(5),
+    }
+    pipe = _step_pipeline(model)
+    pipe._prepare_request_inputs = lambda _prompt, _sampling: dict.fromkeys(
+        ("height", "width", *pipeline_module._MINIMAX_H3_DENOISE_INPUT_KEYS)
+    )
+    pipe._build_denoise_inputs = lambda **_: inputs
+    state = pipe.prepare_encode(StepRequestState(request_id="pika", sampling=_sampling(), prompt="prompt"))
+    assert state.extra[pipeline_module._STEP_SAMPLING_STATE].history is inputs["noise_source"]
+    assert state.extra[pipeline_module._STEP_SAMPLER] == RENOISE_SAMPLER
+    for _ in range(6):
+        assert pipe.denoise_step(None, states=[state]) == {"pika": None}
+    assert state.denoise_completed
+    torch.testing.assert_close(state.latents, expected_video, rtol=0, atol=0)
+    torch.testing.assert_close(state.extra[pipeline_module._STEP_AUDIO_ROWS], expected_audio, rtol=0, atol=0)
 
 
 def test_base_build_inputs_unchanged_without_pika(monkeypatch):
