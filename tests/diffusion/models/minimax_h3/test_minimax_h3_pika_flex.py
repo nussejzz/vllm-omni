@@ -5,7 +5,6 @@ from __future__ import annotations
 import hashlib
 import json
 from datetime import timedelta
-from types import SimpleNamespace
 
 import pytest
 import torch
@@ -13,11 +12,12 @@ import torch.distributed as dist
 import torch.multiprocessing as mp
 from safetensors.torch import save_file
 
-from vllm_omni.diffusion.data import OmniDiffusionConfig
+from vllm_omni.diffusion.data import DiffusionParallelConfig, OmniDiffusionConfig
 from vllm_omni.diffusion.models.minimax_h3 import lora as lora_module
 from vllm_omni.diffusion.models.minimax_h3 import pipeline_minimax_h3 as pipeline_module
 from vllm_omni.diffusion.models.minimax_h3.denoise_loop import minimax_h3_denoise_loop
 from vllm_omni.diffusion.models.minimax_h3.lora import load_pika_h3_lora
+from vllm_omni.diffusion.models.minimax_h3.minimax_h3_transformer import MiniMaxH3DiTArchConfig
 from vllm_omni.diffusion.models.minimax_h3.pika import (
     PIKA_BASE_REVISION,
     PIKA_KNOTS,
@@ -30,9 +30,12 @@ from vllm_omni.diffusion.models.minimax_h3.pika import (
     pika_sigmas,
     pika_tier,
     read_pika_spec,
+    read_startup_pika_spec,
 )
 from vllm_omni.diffusion.models.minimax_h3.scheduling_minimax_h3_euler_ancestral import minimax_h3_rf_v_to_x0
 from vllm_omni.diffusion.models.minimax_h3.time_request import minimax_h3_time_shift_sigmas
+from vllm_omni.diffusion.registry import get_diffusion_pre_process_func
+from vllm_omni.diffusion.request import OmniDiffusionRequest
 from vllm_omni.diffusion.sampler import (
     RENOISE_SAMPLER,
     RenoiseNoiseSource,
@@ -41,11 +44,14 @@ from vllm_omni.diffusion.sampler import (
     resolve_sampler_name,
     sampler_object,
 )
+from vllm_omni.diffusion.sched.step_scheduler import StepScheduler
+from vllm_omni.diffusion.worker.request_batch import DiffusionRequestBatch
+from vllm_omni.diffusion.worker.utils import StepRequestState
 from vllm_omni.errors import OmniClientError
 from vllm_omni.inputs.data import OmniDiffusionSamplingParams
 from vllm_omni.lora.request import LoRARequest
 
-from .test_minimax_h3_lora import _TINY_TARGET_DIMS, _write_tiny_turbo
+from .test_minimax_h3_lora import _TINY_ADALN_TARGET_DIMS, _TINY_TARGET_DIMS, _write_tiny_turbo
 from .test_minimax_h3_step_execution import _make_branch, _make_state, _SegmentMeanModel, _step_pipeline
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu, pytest.mark.diffusion]
@@ -177,6 +183,16 @@ def test_pika_rejects_bad_hash_and_missing_factors(tmp_path, monkeypatch):
         _load(path)
 
 
+@pytest.mark.parametrize(
+    "layout", [{"target_alpha": 128.0}, {"target_alpha": 128.0, "adaln_rank": 16, "adaln_alpha": 16.0}]
+)
+def test_pika_rejects_per_target_alpha_and_adaln_pairs(tmp_path, monkeypatch, layout):
+    monkeypatch.setattr(lora_module, "_TURBO_TARGET_DIMS", _TINY_TARGET_DIMS)
+    monkeypatch.setattr(lora_module, "_TURBO_ADALN_TARGET_DIMS", _TINY_ADALN_TARGET_DIMS)
+    with pytest.raises(ValueError, match="no per-target alpha or AdaLN pairs"):
+        _load(_artifact(tmp_path, **layout))
+
+
 def test_pika_does_not_claim_unrelated_adapter_or_allow_ambiguous_root(tmp_path):
     save_file({"x": torch.ones(1)}, str(tmp_path / "adapter.safetensors"))
     assert read_pika_spec(tmp_path) is None
@@ -278,6 +294,28 @@ def test_pika_sigma_positions_and_pipeline_request_validation():
     base.od_config = OmniDiffusionConfig()
     base._pika_spec = None
     assert base._validate_pika_request(_sampling(num_inference_steps=4), "ref2va") is None
+
+
+@pytest.mark.parametrize("model_class_name", ["MiniMaxH3ModularPipeline", "MiniMaxH3Pipeline"])
+def test_pika_server_sets_the_step_count_before_step_scheduler_admission(tmp_path, model_class_name):
+    _artifact(tmp_path)
+    config = OmniDiffusionConfig(model_class_name=model_class_name, lora_path=str(tmp_path), step_execution=True)
+    pre_process = get_diffusion_pre_process_func(config)
+    scheduler = StepScheduler()
+    scheduler.initialize(config)
+    for request_id, steps in (("omitted", None), ("six", 6), ("four", 4)):
+        request = OmniDiffusionRequest(
+            prompt="prompt", sampling_params=_sampling(num_inference_steps=steps), request_id=request_id
+        )
+        scheduler.add_request(pre_process(request))
+    totals = {request_id: progress.total_steps for request_id, progress in scheduler._request_progress.items()}
+    assert totals == {"omitted": 6, "six": 6, "four": 4}
+    other = tmp_path / "other"
+    other.mkdir()
+    save_file({"x": torch.ones(1)}, str(other / "adapter.safetensors"))
+    for lora_path in (None, str(other)):
+        base = OmniDiffusionConfig(model_class_name=model_class_name, lora_path=lora_path, step_execution=True)
+        assert get_diffusion_pre_process_func(base) is None
 
 
 @pytest.mark.parametrize(
@@ -425,6 +463,10 @@ def test_pika_startup_mode_is_claimed_only_by_a_pika_lora_path(tmp_path):
             _startup_pipe()._resolve_startup_pika(
                 OmniDiffusionConfig(lora_path=str(tmp_path), lora_application="merged"), modular=False
             )
+        with pytest.raises(ValueError, match="lora_backend=peft"):
+            _startup_pipe()._resolve_startup_pika(
+                OmniDiffusionConfig(lora_path=str(tmp_path), lora_backend="distill"), modular=False
+            )
         with pytest.raises(ValueError, match="original"):
             _startup_pipe()._resolve_startup_pika(OmniDiffusionConfig(lora_path=str(tmp_path)), modular=True)
         fasth3 = _startup_pipe()
@@ -444,6 +486,19 @@ def test_pika_startup_mode_is_claimed_only_by_a_pika_lora_path(tmp_path):
         )
     finally:
         torch.backends.cuda.matmul.allow_tf32, torch.backends.cudnn.allow_tf32 = previous
+
+
+def test_pika_must_be_the_only_startup_lora_path(tmp_path):
+    pika, other = tmp_path / "pika", tmp_path / "other"
+    pika.mkdir()
+    other.mkdir()
+    _artifact(pika)
+    save_file({"x": torch.ones(1)}, str(other / "adapter.safetensors"))
+    for paths in ((pika, other), (other, pika)):
+        with pytest.raises(ValueError, match="must be the only --lora-path adapter"):
+            read_startup_pika_spec([str(path) for path in paths])
+    assert read_startup_pika_spec([str(other), str(other / "adapter.safetensors")]) is None
+    assert read_startup_pika_spec([str(pika)]) == read_pika_spec(pika)
 
 
 def test_pika_refuses_a_separate_encoder_stage_and_the_fl2va_adapter(tmp_path):
@@ -489,6 +544,74 @@ def test_pika_unreadable_manifest_next_to_an_adapter_is_an_error(tmp_path):
     assert read_pika_spec(tmp_path) is None
 
 
+def test_pika_manifest_applies_only_to_its_sibling_adapter(tmp_path):
+    _artifact(tmp_path)
+    save_file({"x": torch.ones(1)}, str(tmp_path / "other.safetensors"))
+    with pytest.raises(ValueError, match="only to its sibling adapter.safetensors"):
+        read_pika_spec(tmp_path / "other.safetensors")
+    (tmp_path / "adapter.safetensors").unlink()
+    with pytest.raises(ValueError, match="weights not found"):
+        read_pika_spec(tmp_path)
+
+
+@pytest.fixture
+def _restore_tf32():
+    previous = (torch.backends.cuda.matmul.allow_tf32, torch.backends.cudnn.allow_tf32)
+    yield
+    torch.backends.cuda.matmul.allow_tf32, torch.backends.cudnn.allow_tf32 = previous
+
+
+def _ref2va_config(tmp_path, mocker, lora_path):
+    model_path = tmp_path / "Ref2VA"
+    (model_path / "transformer").mkdir(parents=True)
+    (model_path / "model_index.json").write_text(
+        json.dumps({"_minimax_h3": {"partition": "ref2va", "tasks": ["ref2va"]}})
+    )
+    (model_path / "transformer" / "config.json").write_text("{}")
+    mocker.patch.object(pipeline_module, "get_local_device", return_value=torch.device("cpu"))
+    dit = torch.nn.Module()
+    dit.arch = MiniMaxH3DiTArchConfig()
+    mocker.patch.object(pipeline_module, "MiniMaxH3DiTModel", return_value=dit)
+    mocker.patch.object(pipeline_module, "MiniMaxH3Qwen3VLEncoder", return_value=torch.nn.Module())
+    video_vae = mocker.patch.object(pipeline_module, "MiniMaxH3VideoVAE", return_value=torch.nn.Module())
+    mocker.patch.object(pipeline_module, "MiniMaxH3AudioVAE", return_value=torch.nn.Module())
+    mocker.patch.object(pipeline_module.Qwen2TokenizerFast, "from_pretrained")
+    mocker.patch.object(pipeline_module.Qwen3VLProcessor, "from_pretrained")
+    config = OmniDiffusionConfig(
+        model=str(model_path),
+        task_type="ref2va",
+        lora_path=lora_path,
+        parallel_config=DiffusionParallelConfig(cfg_parallel_size=1, text_encoder_tp_size=1),
+    )
+    return config, video_vae
+
+
+@pytest.mark.parametrize("pika", [True, False])
+def test_pika_server_builds_the_video_vae_with_cudnn_tf32_image_encodes(tmp_path, mocker, _restore_tf32, pika):
+    adapter = tmp_path / "ref2va"
+    adapter.mkdir()
+    _artifact(adapter)
+    config, video_vae = _ref2va_config(tmp_path, mocker, str(adapter) if pika else None)
+    pipeline = pipeline_module.MiniMaxH3Pipeline(od_config=config)
+    assert (pipeline._pika_spec is not None) is pika
+    video_vae.assert_called_once()
+    assert video_vae.call_args.kwargs["keyframe_encode_cudnn_tf32"] is (True if pika else None)
+
+
+@pytest.mark.parametrize("consumer", ["regenerate", "fasth3"])
+def test_pika_server_refuses_another_lora_path_consumer_at_startup(tmp_path, mocker, _restore_tf32, consumer):
+    adapter = tmp_path / "ref2va"
+    adapter.mkdir()
+    _artifact(adapter)
+    config, _ = _ref2va_config(tmp_path, mocker, str(adapter))
+    if consumer == "regenerate":
+        mocker.patch.object(pipeline_module.MiniMaxH3Pipeline, "_load_refinement_adapter", return_value=mocker.Mock())
+    else:
+        mocker.patch.object(pipeline_module, "resolve_fasth3_fusion", return_value=mocker.Mock())
+    with pytest.raises(ValueError, match="cannot be combined"):
+        pipeline_module.MiniMaxH3Pipeline(od_config=config)
+
+
 @pytest.mark.parametrize("attribute", ["_vdn", "_regenerate", "_fasth3"])
 def test_pika_server_mode_is_exclusive_with_other_lora_path_consumers(attribute):
     pipe = _startup_pipe()
@@ -517,6 +640,26 @@ def test_pika_adapter_only_loads_as_the_startup_adapter(tmp_path, monkeypatch):
     with pytest.raises(ValueError, match="incomplete"):
         pipe._validate_diffusion_lora_binding(lora_model=model, bound_lora_names=frozenset())
     pipe._validate_diffusion_lora_binding(lora_model=model, bound_lora_names=frozenset(model.loras))
+
+
+@pytest.mark.parametrize(
+    ("offload", "mode"),
+    [
+        ({"enable_cpu_offload": True}, "model-level CPU offload"),
+        ({"enable_layerwise_offload": True}, "layerwise offload"),
+    ],
+)
+def test_pika_adapter_refuses_dit_weight_offload(tmp_path, monkeypatch, offload, mode):
+    monkeypatch.setattr(lora_module, "_TURBO_TARGET_DIMS", _TINY_TARGET_DIMS)
+    path = _artifact(tmp_path)
+    pipe = _startup_pipe()
+    pipe._turbo_lora_specs, pipe._native_lora_specs = {}, {}
+    pipe._pika_spec = read_pika_spec(path)
+    pipe.od_config = OmniDiffusionConfig(**offload)
+    request = LoRARequest("pika", 7, str(tmp_path))
+    with pytest.raises(ValueError, match=f"Pika dynamic LoRA does not support {mode}$"):
+        pipe._load_diffusion_lora_adapter(lora_request=request, lora_path=str(tmp_path), dtype=torch.bfloat16)
+    assert pipe._pika_lora_id is None
 
 
 def _noise(seed=42):
@@ -719,7 +862,11 @@ def test_pika_step_execution_matches_request_mode_including_interleaving_and_cob
             torch.testing.assert_close(state.extra[pipeline_module._STEP_AUDIO_ROWS], audio, rtol=0, atol=0)
 
 
-def test_pika_request_preparation_uses_release_noise_and_pins_anchors():
+def test_pika_request_preparation_uses_release_noise_and_pins_anchors(monkeypatch):
+    checked = []
+    monkeypatch.setattr(
+        pipeline_module, "_check_replicated_across_dit_ranks", lambda *rows, what: checked.append((rows, what))
+    )
     model = _SegmentMeanModel()
     pipe = _step_pipeline(model)
     spec = _spec()
@@ -752,6 +899,9 @@ def test_pika_request_preparation_uses_release_noise_and_pins_anchors():
     initial_video, initial_audio = expected.initial_rows()
     torch.testing.assert_close(inputs["video_rows"][branch.update_mask], initial_video, rtol=0, atol=0)
     torch.testing.assert_close(inputs["audio_rows"], initial_audio, rtol=0, atol=0)
+    assert [what for _, what in checked] == ["Pika H3 Flex initial noise"]
+    for checked_rows, expected_rows in zip(checked[0][0], (initial_video, initial_audio), strict=True):
+        torch.testing.assert_close(checked_rows, expected_rows, rtol=0, atol=0)
     anchor = expected.visual_anchor(clean, [(1, 4, 6)])
     torch.testing.assert_close(inputs["cond_anchor"], anchor, rtol=0, atol=0)
     assert inputs["sigmas_video"] == pika_sigmas(12.0)
@@ -775,7 +925,85 @@ def test_pika_request_preparation_uses_release_noise_and_pins_anchors():
         torch.testing.assert_close(call["video_rows"][~branch.update_mask], anchor, rtol=0, atol=0)
 
 
-def test_base_build_inputs_unchanged_without_pika():
+def test_pika_prepare_encode_hands_the_request_noise_to_step_sampling():
+    model = _SegmentMeanModel()
+    branch, video, audio = _make_branch(text_len=9, latent_t=2, latent_h=4, latent_w=6, audio_t=3, seed=5)
+    expected_video, expected_audio = _pika_loop(model, branch, video, audio, 5)
+    inputs = {
+        "branch": branch,
+        "video_rows": video,
+        "audio_rows": audio,
+        "cond_anchor": None,
+        "audio_anchor": None,
+        "sigmas_video": pika_sigmas(12.0),
+        "sigmas_audio": pika_sigmas(3.0),
+        "sampler": RENOISE_SAMPLER,
+        "noise_source": _noise(5),
+    }
+    pipe = _step_pipeline(model)
+    pipe._prepare_request_inputs = lambda _prompt, _sampling: dict.fromkeys(
+        ("height", "width", *pipeline_module._MINIMAX_H3_DENOISE_INPUT_KEYS)
+    )
+    pipe._build_denoise_inputs = lambda **_: inputs
+    state = pipe.prepare_encode(StepRequestState(request_id="pika", sampling=_sampling(), prompt="prompt"))
+    assert state.extra[pipeline_module._STEP_SAMPLING_STATE].history is inputs["noise_source"]
+    assert state.extra[pipeline_module._STEP_SAMPLER] == RENOISE_SAMPLER
+    for _ in range(6):
+        assert pipe.denoise_step(None, states=[state]) == {"pika": None}
+    assert state.denoise_completed
+    torch.testing.assert_close(state.latents, expected_video, rtol=0, atol=0)
+    torch.testing.assert_close(state.extra[pipeline_module._STEP_AUDIO_ROWS], expected_audio, rtol=0, atol=0)
+
+
+def _pika_request(call):
+    return call(
+        task="ref2va",
+        text_embeddings=torch.ones(3, 8),
+        text_tags=torch.ones(3, dtype=torch.long),
+        seed=42,
+        latent_t=2,
+        latent_h=4,
+        latent_w=6,
+        audio_t=3,
+        num_frames=22,
+        num_steps=6,
+        video_shift=12.0,
+        audio_shift=3.0,
+        base_schedule=_spec().base_schedule,
+        visual_condition=torch.linspace(-1.001, 1.001, 6 * 96).reshape(6, 96),
+        visual_condition_shape=(1, 4, 6),
+        audio_condition=None,
+        ref_audio_t=None,
+        ref_blocks=[{"kind": "image", "latent_h": 4, "latent_w": 6}],
+    )
+
+
+def test_pika_request_mode_diffuse_hands_the_request_noise_to_the_loop():
+    model = _SegmentMeanModel()
+    pipe = _step_pipeline(model)
+    pipe._pika_spec = _spec()
+    pipe._cache_dit_runtime = None
+    inputs = _pika_request(pipe._build_denoise_inputs)
+    rows = minimax_h3_denoise_loop(
+        model=model,
+        positive=inputs["branch"],
+        initial_video_rows=inputs["video_rows"],
+        initial_audio_rows=inputs["audio_rows"],
+        keyframe_cond_rows=inputs["cond_anchor"],
+        sigmas_video=pika_sigmas(12.0),
+        sigmas_audio=pika_sigmas(3.0),
+        device=torch.device("cpu"),
+        sampler=RENOISE_SAMPLER,
+        noise_source=_noise(),
+    )
+    expected = pipe._unpack_denoised_rows(inputs["branch"], *rows, latent_t=2, latent_h=4, latent_w=6, audio_t=3)
+    for latent, reference in zip(_pika_request(pipe.diffuse), expected, strict=True):
+        torch.testing.assert_close(latent, reference, rtol=0, atol=0)
+
+
+def test_base_build_inputs_unchanged_without_pika(monkeypatch):
+    checked = []
+    monkeypatch.setattr(pipeline_module, "_check_replicated_across_dit_ranks", lambda *rows, what: checked.append(what))
     model = _SegmentMeanModel()
     pipe = _step_pipeline(model)
     inputs = pipe._build_denoise_inputs(
@@ -802,6 +1030,7 @@ def test_base_build_inputs_unchanged_without_pika():
     torch.testing.assert_close(inputs["video_rows"], video, rtol=0, atol=0)
     torch.testing.assert_close(inputs["audio_rows"], audio, rtol=0, atol=0)
     assert inputs["sigmas_video"] == minimax_h3_time_shift_sigmas(num_steps=4, shift_scale=12.0)
+    assert checked == []
 
 
 def test_noise_replication_guard_is_a_noop_on_one_rank():
@@ -838,8 +1067,10 @@ def _run_pika(pipeline, conditioning, extra, control_media=None):
     pipeline._prepare_request_inputs = lambda _prompt, sampling: pipeline._prepare_encoder_conditioning_inputs(
         conditioning, sampling, control_media=control_media
     )
-    request = SimpleNamespace(prompts=["prompt"], sampling_params=_sampling(extra_args=extra, seed=7))
-    return pipeline.forward(request).output
+    request = OmniDiffusionRequest(
+        prompt="prompt", sampling_params=_sampling(extra_args=extra, seed=7), request_id="pika"
+    )
+    return pipeline.forward(DiffusionRequestBatch([request])).output
 
 
 def test_pika_refuses_continue_from():

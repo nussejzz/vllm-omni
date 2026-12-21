@@ -656,8 +656,7 @@ def prepare_encoder_inputs(
     sampling: Any,
     *,
     task: str | None = None,
-    reference_short_edge_for_canvas: Callable[[int, int], int] | None = None,
-    reference_video_tier_for_canvas: Callable[[int, int], tuple[int, int]] | None = None,
+    reference_sizing_for_canvas: Callable[[int, int], tuple[int, tuple[int, int]]] | None = None,
     prepared_reference_videos: list[dict[str, Any]] | None = None,
     refine_source_video: bool = False,
     reference_audio: ReferenceAudioEncodings | None = None,
@@ -819,9 +818,10 @@ def prepare_encoder_inputs(
 
     reference_resize_mode = extra_args.get("reference_resize_mode")
     reference_short_edge = MINIMAX_H3_REFERENCE_IMAGE_SHORT_EDGE
-    if reference_short_edge_for_canvas is not None:
+    reference_video_tier: tuple[int, int] | None = None
+    if reference_sizing_for_canvas is not None:
         reference_resize_mode = "diffusers"
-        reference_short_edge = reference_short_edge_for_canvas(height, width)
+        reference_short_edge, reference_video_tier = reference_sizing_for_canvas(height, width)
     images = _prepare_encoder_images(
         task,
         raw_images,
@@ -865,9 +865,7 @@ def prepare_encoder_inputs(
                         workdir=workdir,
                         start_time_seconds=extra_args.get("start_time_seconds"),
                         frame_workers=reference_frame_workers(),
-                        tier=None
-                        if reference_video_tier_for_canvas is None
-                        else reference_video_tier_for_canvas(height, width),
+                        tier=reference_video_tier,
                     )
                 audio_pool = ThreadPoolExecutor(max_workers=1)
                 try:
