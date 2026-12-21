@@ -136,7 +136,7 @@ class MiniMaxH3Model:
         return _PreparedEvaluation(rows, prepared, times, cond, tuple(float(sigma) for sigma in evaluation.sigmas))
 
     def to_denoised(self, prepared, velocities):
-        rows, model_rows, times = prepared[:3]
+        rows, model_rows, times = prepared.rows, prepared.model_rows, prepared.times
         if self.grid_sigma_x0:
             x0 = tuple(
                 row.index_select(0, index) + sigma * v.float().index_select(0, index)
@@ -280,14 +280,14 @@ class MiniMaxH3ModelBatch:
             else:
                 kwargs = minimax_h3_batched_forward_kwargs(
                     branches=[m.branch for m in models],
-                    video_rows=[p[1][0][0] for p in prepared],
-                    audio_rows=[p[1][1][0] for p in prepared],
-                    t_video=[p[2][0] for p in prepared],
-                    t_audio=[p[2][1] for p in prepared],
-                    imgvid_cond_timesteps=[p[3][0] for p in prepared],
-                    audio_ref_cond_timesteps=[p[3][1] for p in prepared],
-                    video_target_timesteps=[p[1][0][1] for p in prepared],
-                    audio_target_timesteps=[p[1][1][1] for p in prepared],
+                    video_rows=[p.model_rows[0][0] for p in prepared],
+                    audio_rows=[p.model_rows[1][0] for p in prepared],
+                    t_video=[p.times[0] for p in prepared],
+                    t_audio=[p.times[1] for p in prepared],
+                    imgvid_cond_timesteps=[p.cond[0] for p in prepared],
+                    audio_ref_cond_timesteps=[p.cond[1] for p in prepared],
+                    video_target_timesteps=[p.model_rows[0][1] for p in prepared],
+                    audio_target_timesteps=[p.model_rows[1][1] for p in prepared],
                 )
             if pdd:
                 kwargs["pdd_step"] = evaluations[0].state.step_index
