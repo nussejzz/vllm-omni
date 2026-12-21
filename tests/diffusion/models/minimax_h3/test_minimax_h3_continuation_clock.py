@@ -129,9 +129,12 @@ def test_window_clock_reaches_continue_from_and_continue_into():
     _hop(pipeline, "h1w", continue_from="h0", continuation_clock="window")
     _hop(pipeline, "h1r", continue_from="h0", continue_into="h2", continuation_clock="window")
     _hop(pipeline, "h1g", continue_from="h0", continue_into="h2")
-    assert [call.get("temporal_offset") for call in calls] == [None, 170.0, 340.0, 0.0, 0.0, 170.0]
+    _hop(pipeline, "h0r", continue_into="h1", continuation_clock="window")
+    _hop(pipeline, "h0g", continue_into="h1")
+    assert [call.get("temporal_offset") for call in calls] == [None, 170.0, 340.0, 0.0, 0.0, 170.0, 0.0, 0.0]
     assert all(_same(calls[3][key], value) for key, value in calls[1].items() if key != "temporal_offset")
     assert all(_same(calls[4][key], value) for key, value in calls[5].items() if key != "temporal_offset")
+    assert calls[6].keys() == calls[7].keys() and all(_same(calls[6][key], value) for key, value in calls[7].items())
     assert [block["frame_index"] for block in calls[4]["guide_blocks"]] == [0, 102]
     cache = pipeline._latent_clip_cache
     assert cache.get("h1w").start_frame == cache.get("h1").start_frame == 102
