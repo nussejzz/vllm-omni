@@ -5276,7 +5276,6 @@ def test_magi2_continuation_requires_directory_and_uses_server_key(test_client, 
     _wait_for_status(test_client, job, VideoGenerationStatus.COMPLETED.value)
     assert engine.captured_sampling_params_list[0].extra_args["latent_cache_key"] == job
     assert _continue_from(test_client, job).status_code == 400
-    # The stub engine does not publish denoised latents. Supply its file to exercise the API's done marker.
     (tmp_path / f"{job}.pt").touch()
     response = _continue_from(test_client, job)
     assert response.status_code == 200

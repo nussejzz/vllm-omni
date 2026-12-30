@@ -3,6 +3,7 @@
 
 """MAGI-2 AV continuation on the native sampler, with a tiny spatial grid and no weights."""
 
+import os
 from pathlib import Path
 
 import pytest
@@ -127,6 +128,23 @@ def test_unsupported_contracts_are_rejected(tmp_path, field, value):
     extra = {"latent_cache_key": "new", "continue_from": "parent", field: value}
     with pytest.raises(OmniClientError):
         Continuation.resolve(extra, tmp_path, seconds=30, fps=25)
+
+
+def test_cancel_during_publication_leaves_no_prefix(tmp_path, mocker):
+    first = _request(tmp_path, "cancelled")
+    pending = tmp_path / "cancelled.pending"
+    replace = os.replace
+
+    def cancel_then_publish(src, dest):
+        assert pending.exists() and Path(src).is_file()
+        pending.unlink()
+        replace(src, dest)
+
+    publish = mocker.patch("vllm_omni.diffusion.models.magi2.continuation.os.replace", side_effect=cancel_then_publish)
+    first.save(torch.zeros(48, 188, 1, 2), torch.zeros(1292, 64))
+    publish.assert_called_once()
+    assert not first.destination.exists()
+    assert not list(tmp_path.iterdir())
 
 
 def test_ordinary_request_is_a_noop_and_invalid_sources_fail_closed(tmp_path):

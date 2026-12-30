@@ -36,7 +36,6 @@ class DiffusionModelMetadata:
     # ``extra_args["latent_cache_key"]`` and accepts ``extra_args["continue_from"]``
     # to continue one; the video API tags requests with their job id.
     supports_latent_continuation: bool = False
-    # Some pipelines have no in-memory fallback when the video server has no shared directory.
     continuation_requires_cache_dir: bool = False
     # Whether ``/v1/images/segmentations`` may serve this model: it takes one
     # image plus text/box prompts and returns a ``segmentation`` payload.

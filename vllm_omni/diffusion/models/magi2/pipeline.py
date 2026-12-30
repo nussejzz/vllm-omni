@@ -1412,8 +1412,6 @@ class Magi2VideoPipeline(
                 raise OmniClientError("MAGI-2 continuation requires a single HSDP data replica")
             if media.edit is not None:
                 raise OmniClientError("MAGI-2 continuation cannot be combined with an explicit latent edit")
-            # A first frame owns the same samples as a continuation prefix.
-            # Native image/video/audio reference groups occupy separate rows.
             if media.first_frame is not None and media.continuation.source is not None:
                 raise OmniClientError("Use first_frame only on the initial MAGI-2 window")
         requested_steps = sampling.num_inference_steps

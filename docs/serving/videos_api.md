@@ -49,7 +49,7 @@ curl -L "http://localhost:8091/v1/videos/${video_id}/content" -o output.mp4
 | `/v1/videos/{video_id}/content` | `GET` | Download generated content; `variant=video` (default) returns the MP4, `variant=lidar` returns a job's numeric LiDAR file when its record carries a `lidar` descriptor |
 | `/v1/videos/{video_id}` | `DELETE` | Delete a video job and stored output |
 
-Use the `id` returned by `POST /v1/videos` as `{video_id}`. Video jobs require a single API worker. Restarting the server clears the job records, so status and download requests for previous IDs return HTTP 404. MiniMax H3 can still use or delete persisted continuation sources when `latent_cache_dir` is set.
+Use the `id` returned by `POST /v1/videos` as `{video_id}`. Video jobs require a single API worker. Restarting the server clears the job records, so status and download requests for previous IDs return HTTP 404. MiniMax H3 and [MAGI-2](#magi-2-generation) can still use or delete unexpired continuation sources persisted in `latent_cache_dir`.
 
 ### Request Parameters
 
@@ -443,6 +443,15 @@ Alternatively, specify `size` using one of the
 [native dimensions](https://github.com/vllm-project/vllm-omni/blob/main/recipes/SandAI/MAGI-2/MAGI-2-B300.md#output-sizes-and-timing).
 For example, `size=896x512` selects 540p at 16:9. The same options apply
 to text, first-frame and mixed-reference requests.
+
+For experimental forward continuation, configure an absolute, model-specific
+`latent_cache_dir` in `--additional-config` and use `POST /v1/videos` at 25 fps.
+Start the first window with `extra_params={"continuation_lookahead_frames":25,"continue_overlap_frames":33}`.
+For each subsequent request add `continue_from` with the previous job ID.
+MAGI-2 returns the full window, including the shared head and disposable tail.
+The client cuts at the overlap midpoint and compensates for audio sample phase.
+A first-frame lock belongs only on the first window. Reference groups are
+per request. See [MAGI-2 continuation and splicing](https://github.com/vllm-project/vllm-omni/blob/main/recipes/SandAI/MAGI-2/MAGI-2-requests.md#continue-a-shot-across-windows-experimental).
 
 Prepare [`sand-ai/MAGI-2`](https://huggingface.co/sand-ai/MAGI-2) and its encoders
 using the [checkpoint instructions](https://github.com/vllm-project/vllm-omni/blob/main/recipes/SandAI/MAGI-2/MAGI-2-B300.md#prepare-the-checkpoint).

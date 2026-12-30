@@ -266,7 +266,6 @@ def test_continuation_preserves_native_returned_overlap(pipeline, tmp_path, step
     for kind in ("video", "audio"):
         np.testing.assert_array_equal(ordinary[kind], first[kind])
     second = run("second", 43, continue_from="first", continuation_lookahead_frames=25)
-    # 102 raw frames, keep 77, shift 44. The fixture exposes the pre-decode latents.
     np.testing.assert_array_equal(second["video"][:, :9], first["video"][:, 11:20])
     start, stop = 44 * 1764 // 1024, 77 * 1764 // 1024
     np.testing.assert_array_equal(second["audio"][: stop - start], first["audio"][start:stop])
