@@ -239,12 +239,18 @@ def test_local_edit_step_and_request_restore_source_and_release_state(pipeline, 
 
 
 @pytest.mark.parametrize("stepped", [False, True])
-def test_continuation_preserves_native_returned_overlap(pipeline, tmp_path, stepped):
+@pytest.mark.parametrize("mode", ["text", "first", "references"])
+def test_continuation_preserves_native_returned_overlap(pipeline, tmp_path, stepped, mode):
     pipeline._continuation_dir = tmp_path
     pipeline._broadcast_object = lambda obj: obj
 
     def run(key, seed, **settings):
-        state = _state(seed=seed)
+        state = _state(seed=seed, image=mode == "first" and "continue_from" not in settings)
+        if mode == "references":
+            state.prompt["multi_modal_data"] = {"image": "style.png", "video": "action.mp4", "audio": "foley.wav"}
+            state.sampling.extra_args.update(
+                first_frame=False, reference_groups=[{"image": 0}, {"video": 0}, {"audio": 0}]
+            )
         state.sampling.extra_args.update(seconds=4.0, latent_cache_key=key, **settings)
         (tmp_path / f"{key}.pending").touch()
         if not stepped:
@@ -270,13 +276,22 @@ def test_continuation_preserves_native_returned_overlap(pipeline, tmp_path, step
     assert pipeline._decode_video.call_count == pipeline._decode_audio.call_count == 3
 
 
-def test_continuation_cannot_mix_reference_media_or_hsdp_replicas(pipeline, tmp_path):
+def test_continuation_rejects_a_conflicting_first_frame_or_hsdp_replicas(pipeline, tmp_path):
     pipeline._continuation_dir = tmp_path
-    for state in (_state(image=True), _state(refs=True), _state()):
-        state.sampling.extra_args.update(seconds=4.0, latent_cache_key="key", continuation_lookahead_frames=25)
-        pipeline._hsdp_dp = "multi_modal_data" not in state.prompt
-        with pytest.raises(OmniClientError, match="continuation requires"):
+    for state in (_state(image=True), _state(refs=True)):
+        state.sampling.extra_args.update(seconds=4.0, latent_cache_key="new", continue_from="old")
+        with pytest.raises(OmniClientError, match="initial MAGI-2 window"):
             pipeline(_batch(state))
+    mixed = _state()
+    mixed.sampling.extra_args.update(seconds=4.0, latent_cache_key="new", continue_from="old")
+    mixed.prompt["multi_modal_data"] = {"source_video": "edit.mp4", "video_noise_mask": 0}
+    with pytest.raises(OmniClientError, match="explicit latent edit"):
+        pipeline(_batch(mixed))
+    pipeline._hsdp_dp = True
+    state = _state()
+    state.sampling.extra_args.update(seconds=4.0, latent_cache_key="new", continuation_lookahead_frames=25)
+    with pytest.raises(OmniClientError, match="single HSDP"):
+        pipeline(_batch(state))
     pipeline._shared_conditions.assert_not_called()
 
 

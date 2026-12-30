@@ -13,7 +13,7 @@ to [download the result](#poll-and-download).
 | Request | Files you need | Where to find the job ID |
 | --- | --- | --- |
 | [Text](#text) | None | `t2va.job.json` |
-| [Continuation](#continue-a-shot-across-windows-experimental) | One prompt per window | `window-NNN.json` |
+| [Continuation](#continue-a-shot-across-windows-experimental) | One prompt per window, optional references | `window-NNN.json` |
 | [First frame](#first-frame) | `first.jpeg` | `i2va_first.job.json` |
 | [Image ref](#image-ref) | `first.jpeg` | `ref_image.job.json` |
 | [Audio ref](#audio-ref) | `sound.wav` | `ref_audio.job.json` |
@@ -78,12 +78,17 @@ to match it.
 
 ## Continue a shot across windows (experimental)
 
-To extend a text-only scene beyond one request, let the next request
-reuse the previous window's denoised video and audio boundary. This path
-uses the released MAGI-2 checkpoint at 25 fps, one API process, and a
-single data replica. Each window is independently decoded with its own
-prompt and local clock. No images, reference clips, edit masks or
-`continue_into` are accepted in this mode.
+To extend a shot across requests, reuse the previous window's denoised
+video and audio boundary. Use the released MAGI-2 checkpoint at 25 fps,
+one API process and a single data replica. Each window is independently
+decoded with its own prompt and local clock.
+
+Image, video and audio references condition the current window. The
+server carries only the generated boundary from one request to the next.
+Send reference groups again when a later window needs them. A locked first
+frame is allowed only on the opening window because it occupies the same
+positions as a continuation prefix. Explicit edit masks and `continue_into`
+are unsupported in this mode.
 
 Use the [B300 server configuration](MAGI-2-B300.md) with an additional
 `--additional-config '{"latent_cache_dir":"/var/tmp/magi2-clips"}'` flag.
@@ -109,6 +114,46 @@ This saves the full MP4s and job receipts in `run/` and creates
 and directory while the jobs are available. To repeat only the splice,
 use `--clips run/window-000.mp4 run/window-001.mp4 run/window-002.mp4`
 in place of `--prompts A.md B.md C.md` and choose a new output directory.
+
+### Use references or different durations
+
+Pass `--references refs.json` with one entry per prompt. Use file paths
+inside the manifest directory, in upload order. The entries below give
+the opening window a first frame and an audio reference, then guide the
+next window with a silent video and a still. The prompt for the first
+window calls the audio `ref_1`. The second prompt calls the video
+`ref_1` and the still `ref_2`. See [reference order](#reference-order).
+
+```json
+[
+  {
+    "input_references": ["opening.png", "wind.wav"],
+    "first_frame": true,
+    "reference_groups": [{"audio": 0}]
+  },
+  {
+    "input_references": ["motion.mp4", "style.png"],
+    "first_frame": false,
+    "reference_groups": [{"video": 0}, {"image": 0}]
+  }
+]
+```
+
+```console
+python -m tools.magi2.long_video --prompts A.txt B.txt --seconds 8 10 \
+  --size 720x1280 --references refs.json --output mixed
+```
+
+A single `--seconds` value applies to the entire list. For varying window
+lengths, provide one duration per prompt or MP4. Use `{}` for a window with
+text only. An ordinary single image in this manifest defaults to a reference.
+When the source motion spans a whole film, start each reference excerpt
+at the accumulated frame advance, including the shared head. Use
+`--output-frames` to trim the final result to a total frame count ending
+within the new portion of the last window. Inspect the source video frame
+count at 25 fps first.
+
+### Request fields and splice timing
 
 For direct callers, use the [asynchronous text endpoint](#text).
 Send this JSON as the first window's multipart `extra_params` field.

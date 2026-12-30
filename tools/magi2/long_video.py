@@ -8,8 +8,11 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import mimetypes
 import subprocess
 import time
+from contextlib import ExitStack
+from dataclasses import dataclass
 from pathlib import Path
 
 import av
@@ -52,14 +55,24 @@ def _validate(path: Path, frames: int) -> tuple[int, int]:
         return video.codec_context.width, video.codec_context.height
 
 
-def filters(window: Window, count: int) -> str:
+def filters(windows: list[Window], output_frames: int | None = None) -> tuple[str, int]:
     """Keep both tails around the midpoint for the audio fade. Never blend video frames."""
+    count = len(windows)
     if count < 2:
         raise ValueError("Provide at least two windows")
+    if len({w.overlap for w in windows}) != 1:
+        raise ValueError("Every window in the chain needs the same overlap")
     graph = []
-    for i in range(count):
+    start = 0
+    for i, window in enumerate(windows):
         last = i == count - 1
-        left, right, offset = window.piece(i * window.advance, last=last)
+        left, right, offset = window.piece(start, last=last)
+        if last and output_frames is not None:
+            if not start + window.overlap < output_frames <= start + right:
+                raise ValueError("output_frames must end within the new frames of the last retained window")
+            right = output_frames - start
+        end = start + right
+        start += window.advance
         stop = offset + (right - left) * SAMPLES_PER_FRAME + (0 if last else _FADE)
         graph.extend(
             [
@@ -72,12 +85,12 @@ def filters(window: Window, count: int) -> str:
     for i in range(1, count):
         graph.append(f"[{previous}][a{i}]acrossfade=ns={_FADE}:c1=tri:c2=tri[mix{i}]")
         previous = f"mix{i}"
-    return ";".join(graph)
+    return ";".join(graph), end
 
 
-def splice(clips: list[Path], window: Window, target: Path) -> None:
-    graph = filters(window, len(clips))
-    if len({_validate(path, window.frames) for path in clips}) != 1:
+def splice(clips: list[Path], windows: list[Window], target: Path, output_frames: int | None = None) -> None:
+    graph, frames = filters(windows, output_frames)
+    if len({_validate(path, window.frames) for path, window in zip(clips, windows, strict=True)}) != 1:
         raise ValueError("All MAGI-2 windows must have the same dimensions")
     if target.exists():
         raise FileExistsError(target)
@@ -116,7 +129,7 @@ def splice(clips: list[Path], window: Window, target: Path) -> None:
         ],
         check=True,
     )
-    _validate(tmp, window.kept + (len(clips) - 1) * window.advance)
+    _validate(tmp, frames)
     tmp.replace(target)
 
 
@@ -134,25 +147,76 @@ def _checksum(path: Path) -> str:
     return digest.hexdigest()
 
 
+@dataclass(frozen=True)
+class References:
+    paths: tuple[Path, ...] = ()
+    first_frame: bool = False
+    groups: list[dict[str, object]] | None = None
+
+
+def read_references(manifest: Path | None, count: int) -> list[References]:
+    """Input paths are relative to the manifest. Preserve upload order and the native per-type indices."""
+    if manifest is None:
+        return [References() for _ in range(count)]
+    base = manifest.resolve().parent
+    rows = json.loads(manifest.read_text(encoding="utf-8"))
+    if not isinstance(rows, list) or len(rows) != count:
+        raise ValueError("Supply one reference entry per prompt, including {} for a text-only window")
+    result = []
+    for i, row in enumerate(rows):
+        if not isinstance(row, dict) or set(row) - {"input_references", "first_frame", "reference_groups"}:
+            raise ValueError(f"Invalid reference entry for window {i}")
+        first = row.get("first_frame", False)
+        if type(first) is not bool or (i and first):
+            raise ValueError("first_frame can only be true in the initial window")
+        names = row.get("input_references", [])
+        if not isinstance(names, list) or not all(isinstance(name, str) for name in names):
+            raise ValueError("input_references must be an ordered list of file names")
+        paths = tuple((base / name).resolve() for name in names)
+        if not all(p.is_relative_to(base) and p.is_file() for p in paths):
+            raise ValueError("Reference files must exist under the manifest directory")
+        groups = row.get("reference_groups")
+        if groups is not None and (not isinstance(groups, list) or not all(isinstance(g, dict) for g in groups)):
+            raise ValueError("reference_groups must be a list of objects")
+        if not paths and (groups or first):
+            raise ValueError("Missing input_references")
+        result.append(References(paths, first, groups))
+    return result
+
+
 def generate(
-    url: str, prompts: list[Path], output: Path, window: Window, seconds: int, size: str, seed: int
+    url: str,
+    prompts: list[Path],
+    output: Path,
+    windows: list[Window],
+    seconds: list[int],
+    size: str,
+    seed: int,
+    references: list[References],
 ) -> list[Path]:
     """Resume with the same inputs and job IDs, without re-uploading earlier windows as references."""
     endpoint = url.rstrip("/") + "/v1/videos"
     parent = None
     clips = []
     with requests.Session() as http:
-        for i, path in enumerate(prompts):
+        for i, (path, window, duration, refs) in enumerate(zip(prompts, windows, seconds, references, strict=True)):
             prompt = path.read_text(encoding="utf-8")
+            extra = controls(window, parent)
+            if refs.paths:
+                extra["first_frame"] = refs.first_frame
+                if refs.groups is not None:
+                    extra["reference_groups"] = refs.groups
             settings = {
-                "seconds": str(seconds),
+                "seconds": str(duration),
                 "size": size,
                 "fps": str(FPS),
                 "num_inference_steps": str(CFG.num_inference_steps),
                 "seed": str(seed + 10007 * i),
-                "extra_params": json.dumps(controls(window, parent)),
+                "extra_params": json.dumps(extra),
             }
             key = dict(settings, prompt_sha256=hashlib.sha256(prompt.encode()).hexdigest())
+            if refs.paths:
+                key["reference_sha256"] = json.dumps([_checksum(p) for p in refs.paths])
             receipt = output / f"window-{i:03}.json"
             clip = receipt.with_suffix(".mp4")
             if receipt.exists():
@@ -166,7 +230,17 @@ def generate(
                 if clip.exists():
                     raise ValueError(f"Missing receipt for existing window {i}")
                 fields = dict(settings, prompt=prompt)
-                response = http.post(endpoint, files=[(k, (None, v)) for k, v in fields.items()], timeout=180)
+                with ExitStack() as stack:
+                    uploads = [
+                        (
+                            "input_references",
+                            (f.name, stack.enter_context(f.open("rb")), mimetypes.guess_type(f.name)[0]),
+                        )
+                        for f in refs.paths
+                    ]
+                    response = http.post(
+                        endpoint, files=[(k, (None, v)) for k, v in fields.items()] + uploads, timeout=180
+                    )
                 response.raise_for_status()
                 job = response.json()["id"]
                 _write_receipt(receipt, {"id": job, "inputs": key})
@@ -210,7 +284,17 @@ def main() -> None:
         "--output", required=True, type=Path, help="Directory for the windows, job records and film.mp4"
     )
     parser.add_argument("--server", default="http://127.0.0.1:8000")
-    parser.add_argument("--seconds", type=int, default=30, choices=range(1, 31))
+    parser.add_argument(
+        "--seconds",
+        nargs="+",
+        type=int,
+        default=[30],
+        choices=range(1, 31),
+        metavar="SECONDS",
+        help="One duration, or one per window",
+    )
+    parser.add_argument("--references", type=Path, help="JSON array of ordered uploads for each prompt")
+    parser.add_argument("--output-frames", type=int, help="Trim the retained last window to this total frame count")
     parser.add_argument("--size", default="1472x640")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--overlap", type=int, default=33)
@@ -218,13 +302,22 @@ def main() -> None:
     args = parser.parse_args()
     if len(args.prompts or args.clips) < 2:
         parser.error("Pass two or more prompts or clips")
-    frames = CFG.output_frames(CFG.latent_lengths(args.seconds)[0])
-    window = Window(frames, args.overlap, args.lookahead)
+    count = len(args.prompts or args.clips)
+    if args.clips and args.references:
+        parser.error("--references requires --prompts")
+    seconds = args.seconds * count if len(args.seconds) == 1 else args.seconds
+    if len(seconds) != count:
+        parser.error("Use one --seconds value or one per window")
+    windows = [Window(CFG.output_frames(CFG.latent_lengths(t)[0]), args.overlap, args.lookahead) for t in seconds]
+    references = read_references(args.references, count)
+    filters(windows, args.output_frames)
     args.output.mkdir(parents=True, exist_ok=True)
     if (args.output / "film.mp4").exists():
         parser.error("film.mp4 already exists. Choose a fresh output directory")
-    clips = args.clips or generate(args.server, args.prompts, args.output, window, args.seconds, args.size, args.seed)
-    splice(clips, window, args.output / "film.mp4")
+    clips = args.clips or generate(
+        args.server, args.prompts, args.output, windows, seconds, args.size, args.seed, references
+    )
+    splice(clips, windows, args.output / "film.mp4", args.output_frames)
 
 
 if __name__ == "__main__":
