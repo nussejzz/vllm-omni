@@ -403,7 +403,11 @@ class OmniOpenAIServingVideo:
     def supports_latent_continuation(self) -> bool:
         """Return whether the configured diffusion model can continue a cached clip."""
         _, metadata = self._resolve_diffusion_metadata()
-        return any(item.supports_latent_continuation for item in metadata)
+        return any(
+            item.supports_latent_continuation
+            and (not item.continuation_requires_cache_dir or self.latent_cache_dir is not None)
+            for item in metadata
+        )
 
     @property
     def latent_cache_dir(self) -> Path | None:

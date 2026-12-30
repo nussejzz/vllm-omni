@@ -13,6 +13,7 @@ to [download the result](#poll-and-download).
 | Request | Files you need | Where to find the job ID |
 | --- | --- | --- |
 | [Text](#text) | None | `t2va.job.json` |
+| [Continuation](#continue-a-shot-across-windows-experimental) | One prompt per window | `window-NNN.json` |
 | [First frame](#first-frame) | `first.jpeg` | `i2va_first.job.json` |
 | [Image ref](#image-ref) | `first.jpeg` | `ref_image.job.json` |
 | [Audio ref](#audio-ref) | `sound.wav` | `ref_audio.job.json` |
@@ -74,6 +75,89 @@ For a structured prompt, replace the prompt field with
 `-F 'prompt=<caption.json'`. The [D05 caption](../../../tests/e2e/accuracy/magi2/inputs/sample_enhanced_t2v.json)
 describes a ten-second clip. Save it as `caption.json` and set `seconds=10`
 to match it.
+
+## Continue a shot across windows (experimental)
+
+To extend a text-only scene beyond one request, let the next request
+reuse the previous window's denoised video and audio boundary. This path
+uses the released MAGI-2 checkpoint at 25 fps, one API process, and a
+single data replica. Each window is independently decoded with its own
+prompt and local clock. No images, reference clips, edit masks or
+`continue_into` are accepted in this mode.
+
+Use the [B300 server configuration](MAGI-2-B300.md) with an additional
+`--additional-config '{"latent_cache_dir":"/var/tmp/magi2-clips"}'` flag.
+Choose a private, writable, absolute directory dedicated to this model
+and visible to the API server and workers. For long requests, set
+`VLLM_OMNI_ASYNC_OUTPUT_TIMEOUT=4200` and
+`VLLM_OMNI_DLO_DP_WAVE_TIMEOUT=4200` in the server environment.
+
+From a checkout with vLLM-Omni, PyAV, requests and FFmpeg with libx264,
+put one full MAGI-2 prompt for each 30-second window into a separate
+UTF-8 text file. Describe the shared action at the start of each
+continuation. The final second gives the model room to finish the motion
+and is discarded, including in the last window.
+
+```console
+python -m tools.magi2.long_video --prompts A.md B.md C.md \
+  --seconds 30 --size 1472x640 --lookahead 25 --overlap 33 \
+  --seed 42 --output run
+```
+
+This saves the full MP4s and job receipts in `run/` and creates
+`run/film.mp4`. Restart an interrupted download with the same arguments
+and directory while the jobs are available. To repeat only the splice,
+use `--clips run/window-000.mp4 run/window-001.mp4 run/window-002.mp4`
+in place of `--prompts A.md B.md C.md` and choose a new output directory.
+
+For direct callers, use the [asynchronous text endpoint](#text).
+Send this JSON as the first window's multipart `extra_params` field.
+
+```json
+{"continuation_lookahead_frames":25,"continue_overlap_frames":33}
+```
+
+After each job completes, use its returned ID in the next window.
+
+```json
+{
+  "continue_from": "PREVIOUS_JOB_ID",
+  "continuation_lookahead_frames": 25,
+  "continue_overlap_frames": 33,
+  "overlap_duration": 1.32,
+  "continuation_clock": "window",
+  "continuation_pin": "all",
+  "continue_return_overlap": true
+}
+```
+
+The requested seconds cover the entire window. With the settings above
+each MP4 contains 750 frames. Discarding 25 leaves 725, so windows advance
+by 692 frames. The 33-frame overlap is nine video latent time positions.
+Both its regeneration strength and its model noise time are zero on each
+Euler step. The server stores only the boundary needed by the next request
+under the job ID, subject to the video server's cache retention policy.
+An ordinary request without the continuation controls creates no such
+boundary.
+
+| Window | Start frame | Keep local frames, end excluded | Locked audio rows | Audio phase in samples |
+| --- | ---: | --- | ---: | ---: |
+| A | 0 | [0, 708) | 0 | 0 |
+| B | 692 | [16, 708) | 56 | 80 |
+| C | 1384 | [16, 725) | 57 | 160 |
+
+The splice takes one video cut at each overlap midpoint. This gives
+2,109 frames (84.36 seconds) and 3,720,276 samples per channel before
+encoding. Each frame spans 1,764 audio samples, whereas each audio latent
+covers 1,024. The client compensates for the resulting phase before a
+15 ms audio crossfade. Only audio rows ending within the overlap are
+locked. The next partial row is regenerated.
+
+Other overlap and lookahead values must each be one plus a multiple of
+four frames. Use at least five overlap frames and one lookahead frame,
+and leave space for two disjoint overlaps after discarding the lookahead.
+Keep the canvas and overlap fixed within a chain. An exact latent overlap
+still allows differences in independently decoded pixels and motion cadence.
 
 ## First frame
 

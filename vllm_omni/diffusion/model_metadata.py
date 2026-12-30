@@ -36,6 +36,8 @@ class DiffusionModelMetadata:
     # ``extra_args["latent_cache_key"]`` and accepts ``extra_args["continue_from"]``
     # to continue one; the video API tags requests with their job id.
     supports_latent_continuation: bool = False
+    # Some pipelines have no in-memory fallback when the video server has no shared directory.
+    continuation_requires_cache_dir: bool = False
     # Whether ``/v1/images/segmentations`` may serve this model: it takes one
     # image plus text/box prompts and returns a ``segmentation`` payload.
     supports_segmentation: bool = False
@@ -213,6 +215,8 @@ _DIFFUSION_MODEL_METADATA: dict[str, DiffusionModelMetadata] = {
     # magi2/references.py, and one more image for the first frame.
     "Magi2VideoPipeline": DiffusionModelMetadata(
         supports_multimodal_inputs=True,
+        supports_latent_continuation=True,
+        continuation_requires_cache_dir=True,
         supports_latent_mask_editing=True,
         max_multimodal_image_inputs=51,
         supports_mixed_reference_inputs=True,

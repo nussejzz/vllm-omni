@@ -65,6 +65,7 @@ from vllm_omni.diffusion.profiler.diffusion_pipeline_profiler import (
 )
 from vllm_omni.diffusion.worker.request_batch import DiffusionRequestBatch
 from vllm_omni.errors import OmniClientError
+from vllm_omni.model_executor.models.minimax_h3.continuation_request import latent_cache_dir
 from vllm_omni.platforms import current_omni_platform
 
 from . import editing
@@ -77,6 +78,7 @@ from .configuration import (
     resolve_base_size,
 )
 from .configuration import MAGI2_DEFAULT_ASPECT_RATIO as MAGI2_DEFAULT_ASPECT_RATIO
+from .continuation import Continuation
 from .data_proxy import Magi2References, Magi2Sequence
 from .parallel import get_magi2_replica_group
 from .pipeline_magi2 import (
@@ -361,6 +363,7 @@ class _RequestMedia:
     spec: Any = None
     text_features: torch.Tensor | None = None
     edit: editing.EditInputs | None = None
+    continuation: Continuation | None = None
 
 
 @dataclass(frozen=True)
@@ -383,6 +386,7 @@ class _Magi2Step:
     schedule: Magi2EulerSchedule
     edit: editing.LatentEdit | None = None
     restore: editing.RestoreSource | None = None
+    continuation: Continuation | None = None
     resident: ExitStack = field(default_factory=ExitStack)
 
 
@@ -523,6 +527,9 @@ class Magi2VideoPipeline(
             raise RuntimeError("MAGI-2 requires an accelerator")
 
         self.od_config = od_config
+        self._continuation_dir = latent_cache_dir(od_config.additional_config)
+        if self._continuation_dir is not None:
+            self._continuation_dir.mkdir(parents=True, exist_ok=True)
         self._offload_plan = resident_offload_plan(
             od_config,
             self._offload_plan,
@@ -1102,6 +1109,13 @@ class Magi2VideoPipeline(
         audio_len: int,
         cfg: Magi2GenerationConfig = MAGI2_GENERATION_CONFIG,
     ) -> tuple[editing.LatentEdit | None, editing.RestoreSource | None]:
+        continuation = media.continuation
+        if continuation is not None and continuation.source is not None:
+            with self._agree_stage("read continuation prefix"):
+                prefix = continuation.read(grid) if self._is_output_rank else None
+            prefix = self._broadcast_object(prefix)
+            with self._agree_stage("stage continuation prefix"):
+                return continuation.stage(prefix, grid, audio_len, self.device_str), None
         if media.edit is None:
             return None, None
 
@@ -1343,7 +1357,22 @@ class Magi2VideoPipeline(
         )
         del conditions, edit
         check_request_cancellation(synchronize=True)
-        return self._decode_outputs(video, audio, restore, tail=cfg.tail_frames)
+        return self._decode_window(video, audio, restore, cfg, media.continuation)
+
+    def _decode_window(
+        self,
+        video: torch.Tensor,
+        audio: torch.Tensor,
+        restore: editing.RestoreSource | None,
+        cfg: Magi2GenerationConfig,
+        continuation: Continuation | None,
+    ) -> tuple[np.ndarray | None, np.ndarray | None]:
+        result = self._decode_outputs(video, audio, restore, tail=cfg.tail_frames)
+        if continuation is not None:
+            with self._agree_stage("save continuation prefix"):
+                if self._is_output_rank:
+                    continuation.save(video, audio)
+        return result
 
     def _resolve_request(
         self, raw_prompt: OmniPromptType | None, sampling: OmniDiffusionSamplingParams
@@ -1375,6 +1404,21 @@ class Magi2VideoPipeline(
             raise OmniClientError("MAGI-2 latent-mask editing requires a single HSDP data replica")
         fps = _resolve_fps(sampling, extra)
         seconds = _resolve_seconds(sampling, extra, self.max_seconds, fps=fps)
+        media.continuation = Continuation.resolve(
+            extra, getattr(self, "_continuation_dir", None), fps=fps, seconds=seconds
+        )
+        if media.continuation is not None:
+            if getattr(self, "_hsdp_dp", False):
+                raise OmniClientError("MAGI-2 continuation requires a single HSDP data replica")
+            if (
+                media.first_frame is not None
+                or media.edit is not None
+                or media.images
+                or media.audios
+                or media.videos
+                or media.spec
+            ):
+                raise OmniClientError("MAGI-2 continuation requires T2VA without reference inputs or edits")
         requested_steps = sampling.num_inference_steps
         steps = MAGI2_GENERATION_CONFIG.num_inference_steps if requested_steps is None else int(requested_steps)
         if steps <= 0:
@@ -1436,7 +1480,9 @@ class Magi2VideoPipeline(
             state.latents = video.unsqueeze(0)
             state.do_true_cfg = False
             state.step_index = 0
-            state.extra["magi2"] = _Magi2Step(sequence, audio, first_frame, schedule, edit, restore)
+            state.extra["magi2"] = _Magi2Step(
+                sequence, audio, first_frame, schedule, edit, restore, request.media.continuation
+            )
         return state
 
     def denoise_step(
@@ -1472,9 +1518,9 @@ class Magi2VideoPipeline(
         check_request_cancellation(synchronize=True)
         step = state.extra.pop("magi2")
         step.resident.close()
-        audio, restore, cfg = step.audio, step.restore, step.sequence.cfg
+        audio, restore, cfg, continuation = step.audio, step.restore, step.sequence.cfg, step.continuation
         del step
-        return self._output(*self._decode_outputs(state.latents[0], audio, restore, tail=cfg.tail_frames), fps=cfg.fps)
+        return self._output(*self._decode_window(state.latents[0], audio, restore, cfg, continuation), fps=cfg.fps)
 
     def _clear_dit_residuals(self) -> None:
         """Release Cache-DiT buffers while retaining the installed block hooks."""

@@ -5254,6 +5254,35 @@ def test_latent_continuation_rejects_invalid_sources(
     assert engine.captured_prompt is None
 
 
+def test_magi2_continuation_requires_directory_and_uses_server_key(test_client, mocker: MockerFixture, tmp_path):
+    _mock_encode_video_bytes(mocker)
+    handler = test_client.app.state.openai_serving_video
+    engine = handler._engine_client
+    engine.model_class_name = "Magi2VideoPipeline"
+    assert not handler.supports_latent_continuation
+    assert _continue_from(test_client, "unknown").status_code == 400
+    engine.get_diffusion_od_config = lambda: OmniDiffusionConfig(
+        model_class_name="Magi2VideoPipeline", additional_config={"latent_cache_dir": str(tmp_path)}
+    )
+    assert handler.supports_latent_continuation
+    fields = {
+        "prompt": "A rolling marble.",
+        "seconds": "5",
+        "extra_params": json.dumps({"continuation_lookahead_frames": 25, "latent_cache_key": "forged"}),
+    }
+    first = test_client.post("/v1/videos", data=fields)
+    assert first.status_code == 200
+    job = first.json()["id"]
+    _wait_for_status(test_client, job, VideoGenerationStatus.COMPLETED.value)
+    assert engine.captured_sampling_params_list[0].extra_args["latent_cache_key"] == job
+    assert _continue_from(test_client, job).status_code == 400
+    # The stub engine does not publish denoised latents. Supply its file to exercise the API's done marker.
+    (tmp_path / f"{job}.pt").touch()
+    response = _continue_from(test_client, job)
+    assert response.status_code == 200
+    assert response.json()["remixed_from_video_id"] == job
+
+
 def _serve_latent_directory(engine, directory, **retention):
     engine.get_diffusion_od_config = lambda: OmniDiffusionConfig(  # type: ignore[method-assign]
         model_class_name="MiniMaxH3Pipeline", additional_config={"latent_cache_dir": str(directory), **retention}

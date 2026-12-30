@@ -238,6 +238,48 @@ def test_local_edit_step_and_request_restore_source_and_release_state(pipeline, 
     assert np.all(pipeline(_batch(_state())).output["payload"]["video"] == 200)
 
 
+@pytest.mark.parametrize("stepped", [False, True])
+def test_continuation_preserves_native_returned_overlap(pipeline, tmp_path, stepped):
+    pipeline._continuation_dir = tmp_path
+    pipeline._broadcast_object = lambda obj: obj
+
+    def run(key, seed, **settings):
+        state = _state(seed=seed)
+        state.sampling.extra_args.update(seconds=4.0, latent_cache_key=key, **settings)
+        (tmp_path / f"{key}.pending").touch()
+        if not stepped:
+            return pipeline(_batch(state)).output["payload"]
+        pipeline.prepare_encode(state)
+        for _ in range(3):
+            pipeline.denoise_step(InputBatch.make_batch([state]), states=[state])
+        return pipeline.post_decode(state).output["payload"]
+
+    ordinary = run("ordinary", 42)
+    assert not (tmp_path / "ordinary.pt").exists()
+    first = run("first", 42, continuation_lookahead_frames=25)
+    for kind in ("video", "audio"):
+        np.testing.assert_array_equal(ordinary[kind], first[kind])
+    second = run("second", 43, continue_from="first", continuation_lookahead_frames=25)
+    # 102 raw frames, keep 77, shift 44. The fixture exposes the pre-decode latents.
+    np.testing.assert_array_equal(second["video"][:, :9], first["video"][:, 11:20])
+    start, stop = 44 * 1764 // 1024, 77 * 1764 // 1024
+    np.testing.assert_array_equal(second["audio"][: stop - start], first["audio"][start:stop])
+    assert second["video"].shape == first["video"].shape
+    assert not np.array_equal(second["video"][:, 9], first["video"][:, 20])
+    assert not np.array_equal(second["audio"][stop - start], first["audio"][stop])
+    assert pipeline._decode_video.call_count == pipeline._decode_audio.call_count == 3
+
+
+def test_continuation_cannot_mix_reference_media_or_hsdp_replicas(pipeline, tmp_path):
+    pipeline._continuation_dir = tmp_path
+    for state in (_state(image=True), _state(refs=True), _state()):
+        state.sampling.extra_args.update(seconds=4.0, latent_cache_key="key", continuation_lookahead_frames=25)
+        pipeline._hsdp_dp = "multi_modal_data" not in state.prompt
+        with pytest.raises(OmniClientError, match="continuation requires"):
+            pipeline(_batch(state))
+    pipeline._shared_conditions.assert_not_called()
+
+
 def test_all_generate_masks_are_a_noop_without_sources(pipeline):
     pipeline._broadcast_object = lambda obj: obj
     state = _state()
